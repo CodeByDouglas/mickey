@@ -11,6 +11,9 @@ only: no arrows or emoji, which Mickey's font may not have.
 
 ## Unreleased
 
+- On x86_64 Linux, Nix users can run Mickey from its flake or install it
+  through Home Manager.
+
 - Passwords stay on the PC where you copied them: a copy your password
   manager marks as secret (KeePassXC, Bitwarden's desktop app) no longer
   goes to other PCs, nor into the clipboard history. On Windows, and on
