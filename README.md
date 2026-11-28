@@ -484,7 +484,9 @@ open source by [SignPath.io](https://about.signpath.io), certificate by
 
 Needs [Rust](https://rustup.rs), and on Linux PulseAudio's headers for
 shared audio (`libpulse-dev` on Debian and Ubuntu, `pulseaudio-libs-devel`
-on Fedora; Arch's `libpulse` has them). On Linux you can build both; the
+on Fedora; Arch's `libpulse` has them). Input hotplug also needs libudev
+headers (`libudev-dev` on Debian and Ubuntu, `systemd-devel` on Fedora,
+and `systemd-libs` on Arch). On Linux you can build both; the
 Windows programs are cross-compiled:
 
 ```sh

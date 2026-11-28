@@ -24,7 +24,7 @@ jobs:
     container: ubuntu:22.04
     steps:
       - name: Tools the container lacks
-        run: apt-get update -qq && apt-get install -y -qq curl ca-certificates build-essential git binutils python3 pkg-config libpulse-dev rpm >/dev/null
+        run: apt-get update -qq && apt-get install -y -qq curl ca-certificates build-essential git binutils python3 pkg-config libpulse-dev libudev-dev rpm >/dev/null
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
