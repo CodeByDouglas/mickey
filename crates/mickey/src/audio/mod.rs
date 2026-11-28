@@ -47,6 +47,7 @@ const KEY_AGAIN: Duration = Duration::from_secs(2);
 struct Stream {
     from: IpAddr,
     name: String,
+    peer_key: String,
     opener: Opener,
     player: Option<Sender<(u64, [u8; PCM_BYTES])>>,
     /// When a player was last started: if the sound device cannot open, it
@@ -55,7 +56,14 @@ struct Stream {
     started: Option<std::time::Instant>,
 }
 
-static KEYS: OnceLock<Sender<(StreamKey, IpAddr, String)>> = OnceLock::new();
+struct HeardKey {
+    stream: StreamKey,
+    from: IpAddr,
+    name: String,
+    peer_key: String,
+}
+
+static KEYS: OnceLock<Sender<HeardKey>> = OnceLock::new();
 
 /// Starts listening on `port`. Once per process.
 pub fn listen(port: u16) -> std::io::Result<()> {
@@ -69,18 +77,23 @@ pub fn listen(port: u16) -> std::io::Result<()> {
 }
 
 /// A stream's key, from the data link of the trusted PC at `from`.
-pub fn heard_key(hex: &str, from: IpAddr, name: &str) {
+pub fn heard_key(hex: &str, from: IpAddr, name: &str, peer_key: &[u8; 32]) {
     let key = crate::hex::decode(hex).and_then(|bytes| StreamKey::from_bytes(&bytes));
     match (key, KEYS.get()) {
         (Some(key), Some(keys)) => {
-            let _ = keys.send((key, from, name.to_string()));
+            let _ = keys.send(HeardKey {
+                stream: key,
+                from,
+                name: name.to_string(),
+                peer_key: crate::hex::encode(peer_key),
+            });
         }
         (None, _) => eprintln!("mickey: a bad audio key from {name}"),
         (_, None) => {}
     }
 }
 
-fn receive(socket: &UdpSocket, heard: &Receiver<(StreamKey, IpAddr, String)>) {
+fn receive(socket: &UdpSocket, heard: &Receiver<HeardKey>) {
     let mut streams: HashMap<u32, Stream> = HashMap::new();
     let mut datagram = [0u8; 2048];
     loop {
@@ -88,7 +101,13 @@ fn receive(socket: &UdpSocket, heard: &Receiver<(StreamKey, IpAddr, String)>) {
             continue;
         };
         // Keys first: the first datagrams of a stream follow its key.
-        while let Ok((key, ip, name)) = heard.try_recv() {
+        while let Ok(HeardKey {
+            stream: key,
+            from: ip,
+            name,
+            peer_key,
+        }) = heard.try_recv()
+        {
             // The key is sent again every 2 s: the same stream goes on,
             // its player and its replay window kept.
             if streams.get(&key.id).is_some_and(|stream| stream.from == ip) {
@@ -102,6 +121,7 @@ fn receive(socket: &UdpSocket, heard: &Receiver<(StreamKey, IpAddr, String)>) {
                 Stream {
                     from: ip,
                     name,
+                    peer_key,
                     opener: Opener::new(&key),
                     player: None,
                     started: None,
@@ -127,10 +147,10 @@ fn receive(socket: &UdpSocket, heard: &Receiver<(StreamKey, IpAddr, String)>) {
             stream.started = Some(std::time::Instant::now());
             let (player, sound) = mpsc::channel();
             let _ = player.send(opened);
-            let (name, from) = (stream.name.clone(), stream.from);
+            let (name, peer_key) = (stream.name.clone(), stream.peer_key.clone());
             if thread::Builder::new()
                 .name("audio out".into())
-                .spawn(move || play(&name, from, &sound))
+                .spawn(move || play(&name, &peer_key, &sound))
                 .is_ok()
             {
                 stream.player = Some(player);
@@ -139,18 +159,12 @@ fn receive(socket: &UdpSocket, heard: &Receiver<(StreamKey, IpAddr, String)>) {
     }
 }
 
-/// How loud the PC at `from` plays here: its volume in config.toml, found
-/// by its key (the volume is shared by key, PRD 0012).
-fn volume_of(from: IpAddr) -> f32 {
-    let Ok(Some(config)) = mickey_config::Config::load() else {
-        return 1.0;
-    };
-    config
-        .peers
-        .iter()
-        .find(|peer| peer.address.ip() == from)
-        .and_then(|peer| peer.key.as_deref())
-        .map_or(1.0, |key| config.audio.volume_of(key))
+/// The volume is stored against the sender's authenticated pairing key.
+fn volume_of(peer_key: &str) -> f32 {
+    mickey_config::Config::load()
+        .ok()
+        .flatten()
+        .map_or(1.0, |config| config.audio.volume_of(peer_key))
 }
 
 /// How often a player looks at its PC's volume again: a change in the
@@ -158,7 +172,7 @@ fn volume_of(from: IpAddr) -> f32 {
 const VOLUME_AGAIN: Duration = Duration::from_secs(1);
 
 /// Plays one sending PC until it goes quiet.
-fn play(name: &str, from: IpAddr, sound: &Receiver<(u64, [u8; PCM_BYTES])>) {
+fn play(name: &str, peer_key: &str, sound: &Receiver<(u64, [u8; PCM_BYTES])>) {
     let mut player = match Player::open(name) {
         Ok(player) => player,
         Err(err) => return eprintln!("mickey: {err}"),
@@ -168,7 +182,7 @@ fn play(name: &str, from: IpAddr, sound: &Receiver<(u64, [u8; PCM_BYTES])>) {
     let mut rate = Rate::default();
     let mut drift = Drift::default();
     let mut heard = Instant::now();
-    let mut volume = volume_of(from);
+    let mut volume = volume_of(peer_key);
     let mut volume_read = Instant::now();
     let silence = [0u8; PCM_BYTES];
     loop {
@@ -207,7 +221,7 @@ fn play(name: &str, from: IpAddr, sound: &Receiver<(u64, [u8; PCM_BYTES])>) {
         }
         // Waits for room: the sound card's clock paces this loop.
         if volume_read.elapsed() > VOLUME_AGAIN {
-            volume = volume_of(from);
+            volume = volume_of(peer_key);
             volume_read = Instant::now();
         }
         if let Err(err) = player.write(&pcm, volume) {

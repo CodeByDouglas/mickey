@@ -217,7 +217,7 @@ pub fn run(command: Command) -> Result<(), String> {
             let peers = match (to, config) {
                 (Some(to), _) => vec![config::Peer {
                     name: to.to_string(),
-                    address: to,
+                    address: to.into(),
                     hotkey: None,
                     position: None,
                     key: None,

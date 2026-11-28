@@ -480,6 +480,13 @@ open source by [SignPath.io](https://about.signpath.io), certificate by
   `sha256sum -c SHA256SUMS`. Mickey makes the same two checks before it
   installs an update.
 
+### Saved peer addresses
+
+The `address` field in `[[peer]]` accepts a hostname and port, such as
+`desktop.example.org:4242`, as well as IPv4 and bracketed IPv6 addresses.
+Mickey resolves the name again when reconnecting and still checks the
+peer's pairing key.
+
 ## Build from source
 
 Needs [Rust](https://rustup.rs), and on Linux PulseAudio's headers for
