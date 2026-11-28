@@ -55,6 +55,7 @@ rustPlatform.buildRustPackage {
     description = "Share a keyboard and mouse across computers";
     homepage = "https://github.com/EduardoMG12/mickey";
     license = lib.licenses.gpl3Plus;
+    maintainers = [ lib.maintainers.pschmitt ];
     mainProgram = "mickey";
     platforms = [ "x86_64-linux" ];
   };
