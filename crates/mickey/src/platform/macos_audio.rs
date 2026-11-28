@@ -37,6 +37,13 @@ const CAPTURE_QUEUE_FRAMES: usize = 40;
 /// `CATapUnmuted = 0`, `CATapMuted = 1`.
 const CA_TAP_UNMUTED: isize = 0;
 const CA_TAP_MUTED: isize = 1;
+/// After 10 s (2000 x 5 ms) of all-zero frames on a muted tap without ever
+/// seeing a non-zero sample, unmute local speakers so denied System Audio
+/// Recording permission never traps the Mac in silence.
+const MUTED_ZERO_LIMIT_FRAMES: usize = 2000;
+/// 40 x 50 ms = 2 s without any IOProc callback indicates the output device
+/// disappeared or CoreAudio stopped calling the IOProc.
+const MAX_STALL_TIMEOUTS: usize = 40;
 
 static NEXT_AGGREGATE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -136,8 +143,6 @@ unsafe extern "C" {
 
 #[link(name = "CoreAudio", kind = "framework")]
 unsafe extern "C" {
-    fn AudioHardwareCreateProcessTap(tap_description: *mut c_void, out_tap_id: *mut u32) -> i32;
-    fn AudioHardwareDestroyProcessTap(tap_id: u32) -> i32;
     fn AudioHardwareCreateAggregateDevice(
         description: *const c_void,
         out_device_id: *mut u32,
@@ -160,6 +165,34 @@ unsafe extern "C" {
     fn AudioDeviceDestroyIOProcID(device_id: u32, proc_id: *mut c_void) -> i32;
     fn AudioDeviceStart(device_id: u32, proc_id: *mut c_void) -> i32;
     fn AudioDeviceStop(device_id: u32, proc_id: *mut c_void) -> i32;
+}
+
+type CreateProcessTapFn = unsafe extern "C" fn(*mut c_void, *mut u32) -> i32;
+type DestroyProcessTapFn = unsafe extern "C" fn(u32) -> i32;
+
+/// Resolves macOS 14.2+ CoreAudio Process Tap symbols dynamically via `dlsym`
+/// so Mickey still starts normally on older macOS versions where dyld would
+/// otherwise abort on strong undefined imports.
+fn lookup_process_tap_fns() -> Option<(CreateProcessTapFn, DestroyProcessTapFn)> {
+    // SAFETY: `RTLD_DEFAULT` and static NUL-terminated symbol names; CoreAudio
+    // is already linked and loaded. Both symbols exist on macOS 14.2+.
+    unsafe {
+        let create = libc::dlsym(
+            libc::RTLD_DEFAULT,
+            c"AudioHardwareCreateProcessTap".as_ptr(),
+        );
+        let destroy = libc::dlsym(
+            libc::RTLD_DEFAULT,
+            c"AudioHardwareDestroyProcessTap".as_ptr(),
+        );
+        if create.is_null() || destroy.is_null() {
+            return None;
+        }
+        Some((
+            std::mem::transmute::<*mut c_void, CreateProcessTapFn>(create),
+            std::mem::transmute::<*mut c_void, DestroyProcessTapFn>(destroy),
+        ))
+    }
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -327,6 +360,9 @@ struct CaptureState {
     /// Fractional source-frame accumulator for linear resampling when the tap's
     /// native sample rate differs from 48 kHz.
     resample_phase: f64,
+    /// Trailing source sample carried across chunk boundaries so linear
+    /// interpolation never holds/repeats the last sample of a chunk.
+    prev_sample: Option<(f32, f32)>,
 }
 
 impl CaptureState {
@@ -342,7 +378,7 @@ impl CaptureState {
         }
     }
 
-    fn feed_f32_frames(&mut self, frames: &[(f32, f32)]) {
+    fn feed_f32_frames(&mut self, mut frames: &[(f32, f32)]) {
         let in_rate = self.format.sample_rate;
         if frames.is_empty() || !in_rate.is_finite() || in_rate <= 0.0 {
             return;
@@ -354,20 +390,34 @@ impl CaptureState {
             }
             return;
         }
+        let prev = match self.prev_sample {
+            Some(prev) => prev,
+            None => {
+                let first = frames[0];
+                self.prev_sample = Some(first);
+                frames = &frames[1..];
+                if frames.is_empty() {
+                    return;
+                }
+                first
+            }
+        };
         let step = in_rate / out_rate;
-        let len = frames.len() as f64;
+        let intervals = frames.len() as f64;
         if self.resample_phase < 0.0 {
             self.resample_phase = 0.0;
         }
-        while self.resample_phase < len {
-            let i0 = (self.resample_phase as usize).min(frames.len() - 1);
+        let sample_at = |idx: usize| if idx == 0 { prev } else { frames[idx - 1] };
+        while self.resample_phase < intervals {
+            let i0 = self.resample_phase as usize;
             let frac = (self.resample_phase - i0 as f64) as f32;
-            let (l0, r0) = frames[i0];
-            let (l1, r1) = frames[(i0 + 1).min(frames.len() - 1)];
+            let (l0, r0) = sample_at(i0);
+            let (l1, r1) = sample_at(i0 + 1);
             self.push_stereo(l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac);
             self.resample_phase += step;
         }
-        self.resample_phase -= len;
+        self.resample_phase -= intervals;
+        self.prev_sample = Some(sample_at(frames.len()));
     }
 }
 
@@ -450,27 +500,70 @@ unsafe extern "C" fn tap_io_proc(
     0
 }
 
-/// Core Audio Process Tap system-audio recorder.
-pub struct TapRecorder {
+/// Active CoreAudio resources owned by `TapRecorder`.
+struct TapHandle {
     tap_id: u32,
     aggregate_id: u32,
     proc_id: *mut c_void,
+    destroy_tap: DestroyProcessTapFn,
     rx: Receiver<[u8; PCM_BYTES]>,
     state: *mut CaptureState,
 }
 
+impl Drop for TapHandle {
+    fn drop(&mut self) {
+        // SAFETY: stop and destroy the IOProc first (blocks until any active
+        // callback returns), then destroy aggregate device and Process Tap
+        // (automatically unmuting system audio), then reclaim `CaptureState`.
+        unsafe {
+            AudioDeviceStop(self.aggregate_id, self.proc_id);
+            AudioDeviceDestroyIOProcID(self.aggregate_id, self.proc_id);
+            AudioHardwareDestroyAggregateDevice(self.aggregate_id);
+            (self.destroy_tap)(self.tap_id);
+            drop(Box::from_raw(self.state));
+        }
+    }
+}
+
+/// Core Audio Process Tap system-audio recorder.
+pub struct TapRecorder {
+    handle: Option<TapHandle>,
+    diverted: bool,
+    saw_signal: bool,
+    muted_zero_frames: usize,
+    consecutive_timeouts: usize,
+}
+
 impl TapRecorder {
     pub fn open(diverted: bool) -> Result<Self, String> {
-        let tap_id = create_process_tap(diverted)?;
-        let result = Self::attach_aggregate(tap_id);
+        let handle = Self::open_handle(diverted)?;
+        Ok(Self {
+            handle: Some(handle),
+            diverted,
+            saw_signal: false,
+            muted_zero_frames: 0,
+            consecutive_timeouts: 0,
+        })
+    }
+
+    fn open_handle(diverted: bool) -> Result<TapHandle, String> {
+        let (create_tap, destroy_tap) = lookup_process_tap_fns().ok_or_else(|| {
+            "CoreAudio Process Taps require macOS 14.2 or newer (AudioHardwareCreateProcessTap unavailable)"
+                .to_string()
+        })?;
+        let tap_id = create_process_tap(create_tap, diverted)?;
+        let result = Self::attach_aggregate(tap_id, destroy_tap);
         if result.is_err() {
             // SAFETY: `tap_id` was created above and must not leak on error.
-            unsafe { AudioHardwareDestroyProcessTap(tap_id) };
+            unsafe { destroy_tap(tap_id) };
         }
         result
     }
 
-    fn attach_aggregate(tap_id: u32) -> Result<Self, String> {
+    fn attach_aggregate(
+        tap_id: u32,
+        destroy_tap: DestroyProcessTapFn,
+    ) -> Result<TapHandle, String> {
         let format = tap_format(tap_id)?;
         if !format.sample_rate.is_finite() || format.sample_rate <= 0.0 {
             return Err(format!(
@@ -491,10 +584,11 @@ impl TapRecorder {
             out: [0u8; PCM_BYTES],
             out_pos: 0,
             resample_phase: 0.0,
+            prev_sample: None,
         }));
         let mut proc_id: *mut c_void = std::ptr::null_mut();
         // SAFETY: `aggregate_id` is valid; `state` stays alive until after
-        // `AudioDeviceDestroyIOProcID` in `Drop`.
+        // `AudioDeviceDestroyIOProcID` in `TapHandle::drop`.
         let status = unsafe {
             AudioDeviceCreateIOProcID(aggregate_id, tap_io_proc, state.cast(), &mut proc_id)
         };
@@ -518,10 +612,11 @@ impl TapRecorder {
             return Err(format!("AudioDeviceStart failed ({status})"));
         }
 
-        Ok(Self {
+        Ok(TapHandle {
             tap_id,
             aggregate_id,
             proc_id,
+            destroy_tap,
             rx,
             state,
         })
@@ -529,29 +624,65 @@ impl TapRecorder {
 
     /// Reads the next 5 ms frame, returning `Ok(None)` on a short timeout so
     /// the caller can check its stop flag promptly.
+    ///
+    /// - If CoreAudio stops invoking the IOProc for 2 s (e.g. the output device
+    ///   disappeared), returns an error so the caller cleans up instead of
+    ///   staying silent forever.
+    /// - If a muted tap (`diverted == true`) produces 10 s of pure zeros
+    ///   without ever receiving audio (the behaviour macOS uses when System
+    ///   Audio Recording permission is denied), falls back to an unmuted tap
+    ///   so local speakers are not left silently muted.
     pub fn read(&mut self) -> Result<Option<[u8; PCM_BYTES]>, String> {
-        match self.rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(pcm) => Ok(Some(pcm)),
-            Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+        let Some(handle) = &self.handle else {
+            return Err("CoreAudio capture is closed".into());
+        };
+        match handle.rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(pcm) => {
+                self.consecutive_timeouts = 0;
+                if pcm.iter().any(|&b| b != 0) {
+                    self.saw_signal = true;
+                    self.muted_zero_frames = 0;
+                } else if self.diverted && !self.saw_signal {
+                    self.muted_zero_frames += 1;
+                    if self.muted_zero_frames >= MUTED_ZERO_LIMIT_FRAMES {
+                        self.fallback_unmute()?;
+                    }
+                }
+                Ok(Some(pcm))
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.consecutive_timeouts += 1;
+                if self.consecutive_timeouts >= MAX_STALL_TIMEOUTS {
+                    self.handle = None;
+                    return Err(
+                        "CoreAudio capture stalled (output device removed or stopped)".into(),
+                    );
+                }
+                Ok(None)
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
+                self.handle = None;
                 Err("CoreAudio capture stopped unexpectedly".into())
             }
         }
     }
-}
 
-impl Drop for TapRecorder {
-    fn drop(&mut self) {
-        // SAFETY: stop and destroy the IOProc first (blocks until any active
-        // callback returns), then destroy aggregate device and Process Tap
-        // (automatically unmuting system audio), then reclaim `CaptureState`.
-        unsafe {
-            AudioDeviceStop(self.aggregate_id, self.proc_id);
-            AudioDeviceDestroyIOProcID(self.aggregate_id, self.proc_id);
-            AudioHardwareDestroyAggregateDevice(self.aggregate_id);
-            AudioHardwareDestroyProcessTap(self.tap_id);
-            drop(Box::from_raw(self.state));
-        }
+    /// Tears down the muted tap (immediately unmuting local speakers) and
+    /// reopens an unmuted tap with a clear warning on stderr.
+    fn fallback_unmute(&mut self) -> Result<(), String> {
+        eprintln!(
+            "mickey: 10 s of silence while speakers are muted — unmuting local speakers \
+             (if System Audio Recording permission was denied, grant it in System Settings > \
+             Privacy & Security > Screen & System Audio Recording)"
+        );
+        // Drop the muted handle first so local speakers unmute immediately even
+        // if reopening fails.
+        self.handle = None;
+        self.diverted = false;
+        self.muted_zero_frames = 0;
+        self.consecutive_timeouts = 0;
+        self.handle = Some(Self::open_handle(false)?);
+        Ok(())
     }
 }
 
@@ -642,9 +773,9 @@ unsafe fn dict_set(dict: *mut c_void, key: &str, value: *mut c_void) {
     }
 }
 
-fn create_process_tap(diverted: bool) -> Result<u32, String> {
+fn create_process_tap(create_tap: CreateProcessTapFn, diverted: bool) -> Result<u32, String> {
     // SAFETY: constructs a `CATapDescription` via CoreAudio's Objective-C API
-    // inside an autorelease pool and passes it to `AudioHardwareCreateProcessTap`.
+    // inside an autorelease pool and passes it to `create_tap`.
     unsafe {
         let pool = objc_autoreleasePoolPush();
         let tap_cls = objc_cls(c"CATapDescription");
@@ -677,7 +808,7 @@ fn create_process_tap(diverted: bool) -> Result<u32, String> {
             },
         );
         let mut tap_id = 0u32;
-        let status = AudioHardwareCreateProcessTap(desc, &mut tap_id);
+        let status = create_tap(desc, &mut tap_id);
         type ReleaseFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
         let release: ReleaseFn = std::mem::transmute(objc_msgSend as *const ());
         release(desc, objc_sel(c"release"));
@@ -795,7 +926,7 @@ mod tests {
     const STEREO_FRAMES_PER_PACKET: usize = PCM_BYTES / (CHANNELS * 2);
 
     fn capture_state(sample_rate: f64) -> (CaptureState, Receiver<[u8; PCM_BYTES]>) {
-        let (tx, rx) = mpsc::sync_channel(8);
+        let (tx, rx) = mpsc::sync_channel(16);
         let state = CaptureState {
             tx,
             format: AudioStreamBasicDescription {
@@ -805,6 +936,7 @@ mod tests {
             out: [0u8; PCM_BYTES],
             out_pos: 0,
             resample_phase: 0.0,
+            prev_sample: None,
         };
         (state, rx)
     }
@@ -825,11 +957,34 @@ mod tests {
     #[test]
     fn capture_state_resamples_44100hz_to_48khz_frames() {
         let (mut state, rx) = capture_state(44_100.0);
-        // 441 source frames = 10 ms -> should emit 2 full 5 ms output frames (480 samples).
-        let frames = vec![(0.5f32, -0.5f32); 441];
+        // 442 source frames (> 10 ms across 441 intervals) emit 2 full 5 ms output frames.
+        let frames = vec![(0.5f32, -0.5f32); 442];
         state.feed_f32_frames(&frames);
         assert!(rx.try_recv().is_ok());
         assert!(rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn capture_state_resampler_matches_across_chunk_boundaries() {
+        let ramp: Vec<(f32, f32)> = (0..900)
+            .map(|i| {
+                let v = (i as f32 / 900.0) * 2.0 - 1.0;
+                (v, -v)
+            })
+            .collect();
+
+        let (mut whole, rx_whole) = capture_state(44_100.0);
+        whole.feed_f32_frames(&ramp);
+        let expected: Vec<[u8; PCM_BYTES]> = rx_whole.try_iter().collect();
+
+        let (mut chunked, rx_chunked) = capture_state(44_100.0);
+        for chunk in ramp.chunks(7) {
+            chunked.feed_f32_frames(chunk);
+        }
+        let actual: Vec<[u8; PCM_BYTES]> = rx_chunked.try_iter().collect();
+
+        assert!(!expected.is_empty());
+        assert_eq!(actual, expected);
     }
 
     #[test]
