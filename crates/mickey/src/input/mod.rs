@@ -300,8 +300,14 @@ mod macos {
 
     impl Input {
         pub fn open(_touchpad: &config::Touchpad) -> Result<Input, String> {
-            let ax = plat::accessibility_trusted();
-            let listen = macos_hooks::input_monitoring_trusted();
+            let mut ax = plat::accessibility_trusted();
+            if !ax {
+                ax = macos_hooks::request_accessibility();
+            }
+            let mut listen = macos_hooks::input_monitoring_trusted();
+            if !listen {
+                listen = macos_hooks::request_input_monitoring();
+            }
             if !ax || !listen {
                 return Err(format!(
                     "macOS input capture requires Accessibility ({ax}) and Input Monitoring ({listen}) \

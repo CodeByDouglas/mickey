@@ -15,12 +15,14 @@
 use crate::platform::macos::{self, MICKEY_INPUT};
 use std::ffi::c_void;
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};
 use std::sync::mpsc::{self, Sender};
 
 const CG_HID_EVENT_TAP: u32 = 0;
 const CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
 const CG_EVENT_TAP_OPTION_DEFAULT: u32 = 0;
+const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
+const VK_CAPS_LOCK: u16 = 0x39;
 
 const CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
 const CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
@@ -53,9 +55,25 @@ const CG_EVENT_FIELD_SCROLL_POINT_DELTA_AXIS2: u32 = 97;
 type CGEventTapCallBack =
     unsafe extern "C" fn(*mut c_void, u32, *mut c_void, *mut c_void) -> *mut c_void;
 
+#[repr(C)]
+struct CfOpaque {
+    _private: [u8; 0],
+}
+
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     static kCFRunLoopCommonModes: *const c_void;
+    static kCFBooleanTrue: *const c_void;
+    static kCFTypeDictionaryKeyCallBacks: CfOpaque;
+    static kCFTypeDictionaryValueCallBacks: CfOpaque;
+    fn CFDictionaryCreate(
+        allocator: *const c_void,
+        keys: *const *const c_void,
+        values: *const *const c_void,
+        num_values: isize,
+        key_callbacks: *const c_void,
+        value_callbacks: *const c_void,
+    ) -> *const c_void;
     fn CFMachPortCreateRunLoopSource(
         allocator: *const c_void,
         port: *mut c_void,
@@ -65,6 +83,13 @@ unsafe extern "C" {
     fn CFRunLoopAddSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
     fn CFRunLoopRun();
     fn CFRelease(cf: *const c_void);
+}
+
+#[link(name = "ApplicationServices", kind = "framework")]
+unsafe extern "C" {
+    static kAXTrustedCheckOptionPrompt: *const c_void;
+    /// CoreFoundation `Boolean` (`unsigned char`), not Rust `bool`.
+    fn AXIsProcessTrustedWithOptions(options: *const c_void) -> u8;
 }
 
 #[repr(C)]
@@ -77,6 +102,9 @@ struct CGPoint {
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGPreflightListenEventAccess() -> bool;
+    fn CGRequestListenEventAccess() -> bool;
+    fn CGEventSourceKeyState(state_id: i32, key: u16) -> bool;
+    fn CGEventSourceButtonState(state_id: i32, button: u32) -> bool;
     fn CGEventTapCreate(
         tap: u32,
         place: u32,
@@ -124,11 +152,6 @@ static SWALLOW: AtomicBool = AtomicBool::new(false);
 static HAS_ANCHOR: AtomicBool = AtomicBool::new(false);
 static ANCHOR_X: AtomicI32 = AtomicI32::new(0);
 static ANCHOR_Y: AtomicI32 = AtomicI32::new(0);
-/// Lock-free bitsets of currently held macOS virtual key codes (`0..128`).
-static HELD_KEYS_LO: AtomicU64 = AtomicU64::new(0);
-static HELD_KEYS_HI: AtomicU64 = AtomicU64::new(0);
-/// Lock-free bitmask of currently held mouse buttons (`0..5`).
-static HELD_BUTTONS: AtomicU8 = AtomicU8::new(0);
 
 /// State owned by the `CFRunLoop` thread and passed via `user_info`.
 struct TapContext {
@@ -142,14 +165,62 @@ pub fn input_monitoring_trusted() -> bool {
     unsafe { CGPreflightListenEventAccess() }
 }
 
-/// Whether any key is currently held down.
-pub fn any_key_down() -> bool {
-    HELD_KEYS_LO.load(Ordering::Relaxed) != 0 || HELD_KEYS_HI.load(Ordering::Relaxed) != 0
+/// Prompts macOS to add this process to Privacy & Security > Input Monitoring.
+pub fn request_input_monitoring() -> bool {
+    // SAFETY: takes no arguments; triggers macOS's TCC registration/prompt.
+    unsafe { CGRequestListenEventAccess() }
 }
 
-/// Whether any mouse button is currently held down.
+/// Prompts macOS to add this process to Privacy & Security > Accessibility.
+pub fn request_accessibility() -> bool {
+    // SAFETY: builds a 1-entry `CFDictionary` `{ kAXTrustedCheckOptionPrompt: kCFBooleanTrue }`,
+    // passes it to `AXIsProcessTrustedWithOptions`, and releases it before returning.
+    unsafe {
+        let keys = [kAXTrustedCheckOptionPrompt];
+        let values = [kCFBooleanTrue];
+        let options = CFDictionaryCreate(
+            std::ptr::null(),
+            keys.as_ptr(),
+            values.as_ptr(),
+            1,
+            (&raw const kCFTypeDictionaryKeyCallBacks).cast(),
+            (&raw const kCFTypeDictionaryValueCallBacks).cast(),
+        );
+        let trusted = AXIsProcessTrustedWithOptions(options) != 0;
+        if !options.is_null() {
+            CFRelease(options);
+        }
+        trusted
+    }
+}
+
+/// Whether any key is currently held down, queried directly from macOS HID
+/// state so missed key-up events (tap timeout, Secure Input, keys held at
+/// startup) cannot leave keys stuck. Caps Lock is skipped because it is a
+/// toggle key rather than a held modifier.
+pub fn any_key_down() -> bool {
+    for vk in 0u16..128 {
+        if vk == VK_CAPS_LOCK {
+            continue;
+        }
+        // SAFETY: plain integer arguments (`kCGEventSourceStateHIDSystemState` and keycode).
+        if unsafe { CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE, vk) } {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether any mouse button (`0..5`) is currently held down, queried directly
+/// from macOS HID state.
 pub fn button_down() -> bool {
-    HELD_BUTTONS.load(Ordering::Relaxed) != 0
+    for button in 0u32..5 {
+        // SAFETY: plain integer arguments (`kCGEventSourceStateHIDSystemState` and button index).
+        if unsafe { CGEventSourceButtonState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE, button) } {
+            return true;
+        }
+    }
+    false
 }
 
 /// Turns event suppression on or off. When leaving (`on == true`), disconnects
@@ -321,67 +392,67 @@ unsafe extern "C" fn tap_callback(
         return event;
     }
 
-    let translated = match kind {
+    let translated: [Option<TapEvent>; 2] = match kind {
         CG_EVENT_KEY_DOWN | CG_EVENT_KEY_UP => {
             // SAFETY: `event` is a valid keyboard `CGEventRef`.
             let vk = unsafe { CGEventGetIntegerValueField(event, CG_EVENT_FIELD_KEYBOARD_KEYCODE) };
             let pressed = kind == CG_EVENT_KEY_DOWN;
-            if let Ok(vk) = u16::try_from(vk) {
-                record_key(vk, pressed);
-                Some(TapEvent::Key { vk, pressed })
-            } else {
-                None
-            }
+            [
+                u16::try_from(vk)
+                    .ok()
+                    .map(|vk| TapEvent::Key { vk, pressed }),
+                None,
+            ]
         }
         CG_EVENT_FLAGS_CHANGED => {
             // SAFETY: `event` is a valid flags-changed `CGEventRef`.
             let vk = unsafe { CGEventGetIntegerValueField(event, CG_EVENT_FIELD_KEYBOARD_KEYCODE) };
             // SAFETY: `event` is a valid `CGEventRef`.
             let flags = unsafe { CGEventGetFlags(event) };
-            u16::try_from(vk).ok().and_then(|vk| {
-                modifier_pressed(vk, flags).map(|pressed| {
-                    record_key(vk, pressed);
-                    TapEvent::Key { vk, pressed }
-                })
-            })
+            u16::try_from(vk)
+                .map(|vk| flags_changed_events(vk, flags))
+                .unwrap_or([None, None])
         }
-        CG_EVENT_LEFT_MOUSE_DOWN => {
-            record_button(0, true);
+        CG_EVENT_LEFT_MOUSE_DOWN => [
             Some(TapEvent::Button {
                 button: 0,
                 pressed: true,
-            })
-        }
-        CG_EVENT_LEFT_MOUSE_UP => {
-            record_button(0, false);
+            }),
+            None,
+        ],
+        CG_EVENT_LEFT_MOUSE_UP => [
             Some(TapEvent::Button {
                 button: 0,
                 pressed: false,
-            })
-        }
-        CG_EVENT_RIGHT_MOUSE_DOWN => {
-            record_button(1, true);
+            }),
+            None,
+        ],
+        CG_EVENT_RIGHT_MOUSE_DOWN => [
             Some(TapEvent::Button {
                 button: 1,
                 pressed: true,
-            })
-        }
-        CG_EVENT_RIGHT_MOUSE_UP => {
-            record_button(1, false);
+            }),
+            None,
+        ],
+        CG_EVENT_RIGHT_MOUSE_UP => [
             Some(TapEvent::Button {
                 button: 1,
                 pressed: false,
-            })
-        }
+            }),
+            None,
+        ],
         CG_EVENT_OTHER_MOUSE_DOWN | CG_EVENT_OTHER_MOUSE_UP => {
             // SAFETY: `event` is a valid mouse `CGEventRef`.
             let num =
                 unsafe { CGEventGetIntegerValueField(event, CG_EVENT_FIELD_MOUSE_BUTTON_NUMBER) };
             let pressed = kind == CG_EVENT_OTHER_MOUSE_DOWN;
-            u8::try_from(num).ok().filter(|&b| b < 5).map(|button| {
-                record_button(button, pressed);
-                TapEvent::Button { button, pressed }
-            })
+            [
+                u8::try_from(num)
+                    .ok()
+                    .filter(|&b| b < 5)
+                    .map(|button| TapEvent::Button { button, pressed }),
+                None,
+            ]
         }
         CG_EVENT_MOUSE_MOVED
         | CG_EVENT_LEFT_MOUSE_DRAGGED
@@ -403,7 +474,10 @@ unsafe extern "C" fn tap_callback(
                 }
             }
             let (dx, dy) = (clamp_i32(dx), clamp_i32(dy));
-            (dx != 0 || dy != 0).then_some(TapEvent::Delta { dx, dy })
+            [
+                (dx != 0 || dy != 0).then_some(TapEvent::Delta { dx, dy }),
+                None,
+            ]
         }
         CG_EVENT_SCROLL_WHEEL => {
             // SAFETY: `event` is a valid scroll `CGEventRef`.
@@ -437,15 +511,18 @@ unsafe extern "C" fn tap_callback(
                     dx.saturating_neg().saturating_mul(120),
                 )
             };
-            (vertical != 0 || horizontal != 0).then_some(TapEvent::Wheel {
-                vertical,
-                horizontal,
-            })
+            [
+                (vertical != 0 || horizontal != 0).then_some(TapEvent::Wheel {
+                    vertical,
+                    horizontal,
+                }),
+                None,
+            ]
         }
-        _ => None,
+        _ => [None, None],
     };
 
-    if let Some(ev) = translated {
+    for ev in translated.into_iter().flatten() {
         let _ = ctx.sender.send(ev);
     }
 
@@ -453,35 +530,6 @@ unsafe extern "C" fn tap_callback(
         std::ptr::null_mut()
     } else {
         event
-    }
-}
-
-fn record_key(vk: u16, pressed: bool) {
-    if vk < 64 {
-        let bit = 1u64 << vk;
-        if pressed {
-            HELD_KEYS_LO.fetch_or(bit, Ordering::Relaxed);
-        } else {
-            HELD_KEYS_LO.fetch_and(!bit, Ordering::Relaxed);
-        }
-    } else if vk < 128 {
-        let bit = 1u64 << (vk - 64);
-        if pressed {
-            HELD_KEYS_HI.fetch_or(bit, Ordering::Relaxed);
-        } else {
-            HELD_KEYS_HI.fetch_and(!bit, Ordering::Relaxed);
-        }
-    }
-}
-
-fn record_button(button: u8, pressed: bool) {
-    if button < 5 {
-        let bit = 1u8 << button;
-        if pressed {
-            HELD_BUTTONS.fetch_or(bit, Ordering::Relaxed);
-        } else {
-            HELD_BUTTONS.fetch_and(!bit, Ordering::Relaxed);
-        }
     }
 }
 
@@ -499,6 +547,30 @@ fn scale_continuous_scroll(px: i32) -> i32 {
     if scaled == 0 { px.signum() } else { scaled }
 }
 
+/// Decodes `kCGEventFlagsChanged` into one or two `TapEvent`s.
+///
+/// Caps Lock (`0x39`) reports its *lock* state in `kCGEventFlagMaskAlphaShift`
+/// rather than a physical press/release edge, so each `FlagsChanged` for `0x39`
+/// emits a press+release tap instead of a lingering key-down.
+fn flags_changed_events(vk: u16, flags: u64) -> [Option<TapEvent>; 2] {
+    if vk == VK_CAPS_LOCK {
+        return [
+            Some(TapEvent::Key {
+                vk: VK_CAPS_LOCK,
+                pressed: true,
+            }),
+            Some(TapEvent::Key {
+                vk: VK_CAPS_LOCK,
+                pressed: false,
+            }),
+        ];
+    }
+    [
+        modifier_pressed(vk, flags).map(|pressed| TapEvent::Key { vk, pressed }),
+        None,
+    ]
+}
+
 /// Decodes `kCGEventFlagsChanged` into pressed/released for a modifier key
 /// using macOS's device-dependent left/right modifier bits (`IOLLEvent.h`).
 fn modifier_pressed(vk: u16, flags: u64) -> Option<bool> {
@@ -511,7 +583,6 @@ fn modifier_pressed(vk: u16, flags: u64) -> Option<bool> {
         0x3D => 0x0000_0040, // kVK_RightOption (AltGr)
         0x37 => 0x0000_0008, // kVK_Command (Left Command)
         0x36 => 0x0000_0010, // kVK_RightCommand
-        0x39 => 0x0001_0000, // kVK_CapsLock
         _ => return None,
     };
     Some(flags & mask != 0)
@@ -531,6 +602,25 @@ mod tests {
         assert_eq!(modifier_pressed(0x3A, 0x0008_0040), Some(false));
         // Non-modifier keycode returns None.
         assert_eq!(modifier_pressed(0x00, 0), None);
+    }
+
+    #[test]
+    fn caps_lock_flags_changed_emits_press_and_release_pair() {
+        for flags in [0u64, 0x0001_0000] {
+            assert_eq!(
+                flags_changed_events(VK_CAPS_LOCK, flags),
+                [
+                    Some(TapEvent::Key {
+                        vk: VK_CAPS_LOCK,
+                        pressed: true
+                    }),
+                    Some(TapEvent::Key {
+                        vk: VK_CAPS_LOCK,
+                        pressed: false
+                    }),
+                ]
+            );
+        }
     }
 
     #[test]
