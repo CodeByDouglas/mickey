@@ -755,12 +755,12 @@ unsafe fn ns_str(text: &str) -> *mut c_void {
     }
 }
 
-unsafe fn ns_bool(value: bool) -> *mut c_void {
-    type F = unsafe extern "C" fn(*mut c_void, *mut c_void, bool) -> *mut c_void;
-    // SAFETY: `NSNumber` responds to `numberWithBool:`.
+unsafe fn ns_int(value: i32) -> *mut c_void {
+    type F = unsafe extern "C" fn(*mut c_void, *mut c_void, i32) -> *mut c_void;
+    // SAFETY: `NSNumber` responds to `numberWithInt:` (toll-free bridged to `CFNumber`).
     unsafe {
         let f: F = std::mem::transmute(objc_msgSend as *const ());
-        f(objc_cls(c"NSNumber"), objc_sel(c"numberWithBool:"), value)
+        f(objc_cls(c"NSNumber"), objc_sel(c"numberWithInt:"), value)
     }
 }
 
@@ -773,14 +773,14 @@ unsafe fn dict_set(dict: *mut c_void, key: &str, value: *mut c_void) {
     }
 }
 
-fn create_process_tap(create_tap: CreateProcessTapFn, diverted: bool) -> Result<u32, String> {
-    // SAFETY: constructs a `CATapDescription` via CoreAudio's Objective-C API
-    // inside an autorelease pool and passes it to `create_tap`.
+/// Constructs and retains a configured `CATapDescription` inside the caller's
+/// autorelease pool. Caller must send `release` to the returned object.
+unsafe fn build_tap_description(diverted: bool) -> Result<*mut c_void, String> {
+    // SAFETY: all class/selector names match `<CoreAudio/CATapDescription.h>`
+    // (`privateTap` explicitly declares `setter=setPrivate:`).
     unsafe {
-        let pool = objc_autoreleasePoolPush();
         let tap_cls = objc_cls(c"CATapDescription");
         if tap_cls.is_null() {
-            objc_autoreleasePoolPop(pool);
             return Err(
                 "CoreAudio Process Taps (CATapDescription) require macOS 14.2 or newer".into(),
             );
@@ -793,11 +793,10 @@ fn create_process_tap(create_tap: CreateProcessTapFn, diverted: bool) -> Result<
             empty,
         );
         if desc.is_null() {
-            objc_autoreleasePoolPop(pool);
             return Err("failed to initialize CATapDescription".into());
         }
         msg_void_id(desc, objc_sel(c"setName:"), ns_str("Mickey"));
-        msg_void_bool(desc, objc_sel(c"setPrivateTap:"), true);
+        msg_void_bool(desc, objc_sel(c"setPrivate:"), true);
         msg_void_isize(
             desc,
             objc_sel(c"setMuteBehavior:"),
@@ -807,6 +806,22 @@ fn create_process_tap(create_tap: CreateProcessTapFn, diverted: bool) -> Result<
                 CA_TAP_UNMUTED
             },
         );
+        Ok(desc)
+    }
+}
+
+fn create_process_tap(create_tap: CreateProcessTapFn, diverted: bool) -> Result<u32, String> {
+    // SAFETY: constructs a `CATapDescription` via CoreAudio's Objective-C API
+    // inside an autorelease pool and passes it to `create_tap`.
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let desc = match build_tap_description(diverted) {
+            Ok(desc) => desc,
+            Err(err) => {
+                objc_autoreleasePoolPop(pool);
+                return Err(err);
+            }
+        };
         let mut tap_id = 0u32;
         let status = create_tap(desc, &mut tap_id);
         type ReleaseFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
@@ -885,7 +900,7 @@ fn create_aggregate_for_tap(tap_uid: *mut c_void) -> Result<u32, String> {
             return Err("cannot allocate aggregate sub-tap dictionary".into());
         }
         dict_set(sub_tap, "uid", tap_uid);
-        dict_set(sub_tap, "drift", ns_bool(true));
+        dict_set(sub_tap, "drift", ns_int(1));
         let tap_list = msg_id_id(objc_cls(c"NSArray"), objc_sel(c"arrayWithObject:"), sub_tap);
 
         let desc = msg_id(objc_cls(c"NSMutableDictionary"), objc_sel(c"dictionary"));
@@ -902,10 +917,13 @@ fn create_aggregate_for_tap(tap_uid: *mut c_void) -> Result<u32, String> {
                 std::process::id()
             )),
         );
-        dict_set(desc, "private", ns_bool(true));
-        dict_set(desc, "stacked", ns_bool(false));
-        dict_set(desc, "tapautostart", ns_bool(true));
-        dict_set(desc, "taplist", tap_list);
+        // Keys match `kAudioAggregateDevice*Key` in `<CoreAudio/AudioHardware.h>`.
+        // `tapautostart` is 0 so the IOProc starts immediately rather than
+        // waiting for the first tapped app to emit audio.
+        dict_set(desc, "private", ns_int(1));
+        dict_set(desc, "stacked", ns_int(0));
+        dict_set(desc, "tapautostart", ns_int(0));
+        dict_set(desc, "taps", tap_list);
 
         let mut agg_id = 0u32;
         let status = AudioHardwareCreateAggregateDevice(desc, &mut agg_id);
@@ -992,5 +1010,33 @@ mod tests {
         let (mut state, rx) = capture_state(0.0);
         state.feed_f32_frames(&[(0.25, 0.25); STEREO_FRAMES_PER_PACKET]);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn catap_description_selectors_succeed_at_runtime() {
+        type MsgBool = unsafe extern "C" fn(*mut c_void, *mut c_void) -> bool;
+        type MsgIsize = unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize;
+        type ReleaseFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
+        // SAFETY: exercises real Objective-C `CATapDescription` construction
+        // and property selectors (`setName:`, `setPrivate:`, `setMuteBehavior:`)
+        // without opening a hardware tap or triggering TCC prompts.
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            if objc_cls(c"CATapDescription").is_null() {
+                objc_autoreleasePoolPop(pool);
+                return;
+            }
+            let get_bool: MsgBool = std::mem::transmute(objc_msgSend as *const ());
+            let get_isize: MsgIsize = std::mem::transmute(objc_msgSend as *const ());
+            let release: ReleaseFn = std::mem::transmute(objc_msgSend as *const ());
+
+            for (diverted, expected_mute) in [(false, CA_TAP_UNMUTED), (true, CA_TAP_MUTED)] {
+                let desc = build_tap_description(diverted).expect("build CATapDescription");
+                assert!(get_bool(desc, objc_sel(c"isPrivate")));
+                assert_eq!(get_isize(desc, objc_sel(c"isMuted")), expected_mute);
+                release(desc, objc_sel(c"release"));
+            }
+            objc_autoreleasePoolPop(pool);
+        }
     }
 }
