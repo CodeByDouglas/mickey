@@ -142,6 +142,8 @@ history_auto = "Automático: só quando nenhum outro gerenciador de área de tra
 history_always = "Sempre manter um"
 history_never = "Nunca: outro gerenciador cuida dele"
 history_hint = "Outros gerenciadores: cliphist, CopyQ, Klipper, GPaste, o Win+V do Windows. A área de transferência é compartilhada de qualquer jeito. Vale depois de reiniciar."
+keep_secrets = "Manter senhas neste PC"
+keep_secrets_hint = "Uma cópia que o app marca como secreta não vai para outro PC. O histórico da área de transferência do Mickey sempre a deixa de fora; desligado, ela vai para outros PCs como qualquer cópia, e eles a guardam como qualquer cópia. Gerenciadores de senha marcam as senhas que copiam: o KeePassXC no Windows e no Linux, o app de desktop do Bitwarden no Windows. Uma senha copiada de uma página ou de um arquivo de texto, como um .env, não tem marca e é compartilhada como qualquer cópia. As marcas são lidas no Windows e, no Linux, no Hyprland, no Sway e no KDE (não no GNOME nem no X11)."
 warn_received = "Avisar antes de abrir arquivos de outros PCs (Windows)"
 warn_received_hint = "Marca como vindos da Internet, e o SmartScreen e o Office avisam. Desligado, ficam marcados como da sua rede local; o Defender verifica de qualquer jeito."
 check_updates = "Procurar uma versão nova do Mickey uma vez por dia"
@@ -281,6 +283,14 @@ recorded_double = "Gravado: toque duplo em {key}"
 not_keys_double = "Foram teclas juntas; aqui, toque duas vezes numa tecla só."
 double_in_chord = "Foi um toque duplo; ele fica na linha Toque duplo."
 could_not_record = "Não foi possível gravar: {err}"
+
+[secret_kept]
+window_title = "Mickey: uma senha ficou aqui"
+heading = "Uma senha ficou neste PC"
+body = "O que você copiou foi marcado como secreto pelo app (um gerenciador de senhas), e suas configurações não deixam segredos irem para outros PCs. Dá para mudar isso em Configurações > Geral."
+never = "Não mostrar mais"
+ok = "OK"
+settings = "Abrir configurações"
 
 [whats_new]
 window_title = "Mickey {version}: novidades"
