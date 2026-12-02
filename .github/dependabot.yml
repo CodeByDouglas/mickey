@@ -13,6 +13,12 @@ updates:
       cargo-patch:
         patterns: ["*"]
         update-types: ["patch"]
+    ignore:
+      # ashpd 0.14 moves to zbus 6 while ksni (the tray icon) is still on
+      # zbus 5: both would ship, for about 2.4 MB and nothing new Mickey
+      # uses. Bump them together once ksni moves (#296).
+      - dependency-name: ashpd
+        versions: [">= 0.14"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
