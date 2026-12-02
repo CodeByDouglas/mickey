@@ -435,7 +435,9 @@ pub fn run(
                         && !peers
                             .iter()
                             .any(|other| other.key.as_ref() == Some(link.peer_key()))
-                        && peer.address.is_some_and(|address| {
+                        // The address this link reached: a hostname peer
+                        // may not have one saved yet.
+                        && link.peer_addr().is_ok_and(|address| {
                             shared.trusted.lock_anyway().can_replace_key(
                                 &key,
                                 link.peer_key(),

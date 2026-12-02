@@ -35,9 +35,11 @@ impl PeerAddress {
         }
     }
 
+    /// Whether this is the numeric address `ip`. A hostname never matches:
+    /// resolving it here would block the clipboard and transfer threads
+    /// that ask for a name, for seconds when DNS is down.
     pub fn matches_ip(&self, ip: IpAddr) -> bool {
-        self.resolve()
-            .is_ok_and(|addresses| addresses.iter().any(|address| address.ip() == ip))
+        self.numeric().is_some_and(|address| address.ip() == ip)
     }
 }
 
@@ -98,6 +100,16 @@ impl FromStr for PeerAddress {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_numeric_address_matches_an_ip() {
+        let address = |text: &str| text.parse::<PeerAddress>().unwrap();
+        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+        assert!(address("192.0.2.10:4242").matches_ip(ip("192.0.2.10")));
+        assert!(!address("192.0.2.11:4242").matches_ip(ip("192.0.2.10")));
+        // Even one that would resolve to it: no DNS on this path.
+        assert!(!address("localhost:4242").matches_ip(ip("127.0.0.1")));
+    }
 
     #[test]
     fn parses_dns_without_resolving_it() {

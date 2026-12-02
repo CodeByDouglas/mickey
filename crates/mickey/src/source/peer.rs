@@ -107,12 +107,11 @@ pub(super) fn connect_first(
     // Marked before the thread starts, so the main loop sees it at once.
     let pairing = PairingWith::start(&shared.pairing, endpoint.clone());
     crate::threads::spawn("connect", move || {
-        let result = dial(&endpoint, key, &shared.identity).and_then(|(to, link)| {
-            if key.is_some_and(|key| key != *link.peer_key()) {
-                return Ok(link); // The main loop reports the changed identity.
-            }
-            connect_and_pair(link, &shared.trusted, &name, to)
-        });
+        // A changed key goes through pairing too, as a reinstalled PC
+        // should; the main loop then decides whether it may replace the
+        // pinned one (#184).
+        let result = dial(&endpoint, key, &shared.identity)
+            .and_then(|(to, link)| connect_and_pair(link, &shared.trusted, &name, to));
         drop(pairing);
         match result {
             Ok(link) => {
@@ -349,10 +348,6 @@ pub(super) fn reconnect(
             let Ok((to, mut link)) = dial(&endpoint, key, &shared.identity) else {
                 continue;
             };
-            if key.is_some_and(|key| key != *link.peer_key()) {
-                let _ = back.send((index, link));
-                return;
-            }
             let trusted = shared.trusted.lock_anyway().is_trusted(link.peer_key());
             if !trusted {
                 println!(
@@ -434,6 +429,52 @@ pub(super) fn save_key(name: &str, key: &[u8; 32]) -> bool {
 mod tests {
     use super::*;
     use std::io::{Error, ErrorKind};
+
+    /// A PC that answers with another key than the pinned one, but a key
+    /// this PC trusts (it was paired again), still gets the Hello before
+    /// its link reaches the main loop: without it, the target never
+    /// starts serving that link.
+    #[test]
+    fn a_changed_but_trusted_key_still_says_hello() {
+        use std::net::TcpListener;
+        use std::time::Duration;
+        let target = Identity::generate().unwrap();
+        let scratch = crate::test_util::Scratch::new("changed-key-hello");
+        let trusted = trust::shared(&scratch.0).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        trusted
+            .lock_anyway()
+            .add(*target.public(), &addr.to_string())
+            .unwrap();
+        let served = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut link = transport::accept(stream, &target).unwrap();
+            link.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let first = link.recv();
+            if matches!(first, Ok(Message::Hello { .. })) {
+                transport::send_hello(&mut link).unwrap();
+            }
+            first.is_ok_and(|message| matches!(message, Message::Hello { .. }))
+        });
+        let shared = Arc::new(Shared {
+            identity: Identity::generate().unwrap(),
+            trusted,
+            pairing: Pairing::default(),
+        });
+        // Pinned to a key the target no longer has.
+        let peer = Peer::new(
+            "Desk".into(),
+            config::PeerAddress::Ip(addr),
+            Some([7; 32]),
+            Instant::now(),
+        );
+        let (back, links) = mpsc::channel();
+        connect_first(0, &peer, &shared, &back);
+        let (index, _link) = links.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(index, 0);
+        assert!(served.join().unwrap(), "the target never got a Hello");
+    }
 
     #[test]
     fn a_refused_pairing_says_what_to_do_on_the_other_pc() {
