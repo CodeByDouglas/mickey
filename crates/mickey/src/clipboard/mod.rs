@@ -262,25 +262,30 @@ fn to_share(content: Option<Content>, secret: bool, keep: bool) -> Option<Conten
 }
 
 /// Whether the app that copied marked it secret (#425): on Windows the
-/// marks its own clipboard history obeys, on Wayland KDE's hint
-/// (`watch`). Not seen on X11 or GNOME.
+/// marks its own clipboard history obeys, on Wayland KDE's hint (`watch`),
+/// on macOS `NSPasteboard` concealed/transient/auto-generated types. Not
+/// seen on X11 or GNOME.
 fn copied_secret() -> bool {
     #[cfg(windows)]
     return crate::platform::secret_marks::copied_secret();
     #[cfg(target_os = "linux")]
     return watch::copied_secret();
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    return crate::platform::macos::copied_secret();
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     false
 }
 
-/// A number that changes with every copy: the system's on Windows, the
-/// watcher's count on Wayland; 0 elsewhere.
+/// A number that changes with every copy: the system's on Windows and macOS,
+/// the watcher's count on Wayland; 0 elsewhere.
 fn changes() -> u32 {
     #[cfg(windows)]
     return crate::platform::windows::clipboard_sequence();
     #[cfg(target_os = "linux")]
     return watch::selections();
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    return crate::platform::macos::clipboard_sequence() as u32;
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     0
 }
 

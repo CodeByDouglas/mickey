@@ -26,7 +26,7 @@ png = "0.18"
 # download's hash (SHA-256) before anything is installed. Hand-written
 # crypto is how such checks go wrong; curve25519-dalek, which Ed25519
 # builds on, is already in the tree through snow.
-ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+ed25519-dalek = { version = "3", default-features = false }
 sha2 = { version = "0.11", default-features = false }
 
 # The MCP server (PRD 0014) reads and writes JSON-RPC messages. A hand-
@@ -46,7 +46,7 @@ blake3 = "1"
 # brings Microsoft's `windows` crate; that one only for the output's mute.
 # Their COM interfaces by hand would be long and easy to get wrong.
 [target.'cfg(windows)'.dependencies]
-wasapi = "0.27"
+wasapi = "0.28"
 # Win32_System_Com_StructuredStorage and Win32_System_Variant: IMMDevice::Activate
 # (platform/output.rs) needs them; wasapi turns them on too, but this crate
 # should not rely on that.
@@ -57,6 +57,7 @@ windows = { version = "0.62", features = ["Win32_Media_Audio", "Win32_Media_Audi
 # 0015), whose value differs between CPU architectures. Already in the
 # tree through many crates.
 libc = "0.2"
+udev = "0.9"
 # Desktops other than Hyprland (PRD 0004): the RemoteDesktop portal
 # (ashpd) and libei (reis, pure Rust). Both over async-io, already in the
 # tree through ksni, so no tokio; ashpd's zbus 5 is ksni's too.
