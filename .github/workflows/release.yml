@@ -99,9 +99,33 @@ jobs:
           name: windows
           path: Mickey-Setup-*.exe
 
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo build --release --workspace --locked
+      - name: Pack
+        run: |
+          dir=mickey-macos-aarch64
+          mkdir "$dir"
+          cp target/release/mickey target/release/mickey-ui "$dir/"
+          cp packaging/macos/* README.md LICENSE "$dir/"
+          cp assets/mascot/ratao.png "$dir/mickey.png"
+          # The crates' own notices travel with the binaries.
+          python3 tools/licenses/third_party_licenses.py aarch64-apple-darwin > "$dir/THIRD-PARTY-LICENSES.txt"
+          tar czf "$dir.tar.gz" "$dir"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos
+          path: mickey-macos-aarch64.tar.gz
+
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, windows]
+    needs: [linux, windows, macos]
     runs-on: ubuntu-latest
     # The release key is used here only. With the "release" environment set
     # to require the maintainer's approval (and the key kept as its secret),
@@ -122,8 +146,8 @@ jobs:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
         run: |
           # Checksums, so a download can be checked (sha256sum -c SHA256SUMS).
-          cp linux/mickey-linux-x86_64.tar.gz linux/mickey_*.deb linux/mickey-*.rpm windows/Mickey-Setup-*.exe .
-          sha256sum mickey-linux-x86_64.tar.gz mickey_*.deb mickey-*.rpm Mickey-Setup-*.exe > SHA256SUMS
+          cp linux/mickey-linux-x86_64.tar.gz linux/mickey_*.deb linux/mickey-*.rpm windows/Mickey-Setup-*.exe macos/mickey-macos-aarch64.tar.gz .
+          sha256sum mickey-linux-x86_64.tar.gz mickey_*.deb mickey-*.rpm Mickey-Setup-*.exe mickey-macos-aarch64.tar.gz > SHA256SUMS
           # Signed (PRD 0013): Mickey installs an update only with a valid
           # signature. No key, no release.
           if [ -z "$RELEASE_SIGNING_KEY" ]; then
@@ -139,4 +163,4 @@ jobs:
           source/tools/release-notes.sh "$GITHUB_REF_NAME" "$GITHUB_REPOSITORY" > notes.md
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
             --title "Mickey $GITHUB_REF_NAME" --notes-file notes.md --generate-notes \
-            mickey-linux-x86_64.tar.gz mickey_*.deb mickey-*.rpm Mickey-Setup-*.exe SHA256SUMS SHA256SUMS.sig
+            mickey-linux-x86_64.tar.gz mickey_*.deb mickey-*.rpm Mickey-Setup-*.exe mickey-macos-aarch64.tar.gz SHA256SUMS SHA256SUMS.sig
