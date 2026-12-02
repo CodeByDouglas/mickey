@@ -46,7 +46,7 @@ blake3 = "1"
 # brings Microsoft's `windows` crate; that one only for the output's mute.
 # Their COM interfaces by hand would be long and easy to get wrong.
 [target.'cfg(windows)'.dependencies]
-wasapi = "0.27"
+wasapi = "0.28"
 # Win32_System_Com_StructuredStorage and Win32_System_Variant: IMMDevice::Activate
 # (platform/output.rs) needs them; wasapi turns them on too, but this crate
 # should not rely on that.
