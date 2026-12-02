@@ -195,3 +195,26 @@ speakers stay silent the whole time.
   - The sender was fine throughout: 11 992 of 12 000 datagrams a minute,
     none failed. Its Wi-Fi now and then paused for over 250 ms, which ends
     a stream (*went quiet*).
+- **macOS uses CoreAudio Process Taps, not a virtual driver** (2026-12-02,
+  #570, #577, #589).
+  - Playback goes through `AudioQueue` (`AudioToolbox`, 48 kHz stereo
+    16-bit LE, 4 x 5 ms queued buffers primed before `AudioQueueStart`).
+  - Capture uses `AudioHardwareCreateProcessTap` (macOS 14.2+) attached to
+    a private aggregate device (`kAudioAggregateDeviceTapListKey = "taps"`,
+    `tapautostart = 0`), with `AudioHardwareCreateProcessTap` and
+    `AudioHardwareDestroyProcessTap` resolved via `dlsym` so Mickey still
+    starts on macOS older than 14.2. `CATapDescription.privateTap` uses the
+    custom Objective-C setter `setPrivate:`.
+  - `speakers::divert()` is handled natively by `CATapMuted` on the tap,
+    and CoreAudio restores local audio automatically when the tap is
+    destroyed or the process exits.
+  - When System Audio Recording permission is denied, macOS hands a tap
+    all-zero buffers instead of returning an error. To avoid muting a
+    denied Mac into silence without undoing diversion after quiet startup,
+    `TapRecorder` opens unmuted (`CATapUnmuted`) and reopens muted
+    (`CATapMuted`) only when the first non-zero sample arrives (proving
+    permission was granted).
+  - The global tap passes Mickey's own CoreAudio process object
+    (`kAudioHardwarePropertyTranslatePIDToProcessObject`) in
+    `initStereoGlobalTapButExcludeProcesses:` so a Mac playing a peer's
+    sound while sending its own does not echo it back.

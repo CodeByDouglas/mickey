@@ -11,6 +11,10 @@ only: no arrows or emoji, which Mickey's font may not have.
 
 ## Unreleased
 
+- macOS on Apple Silicon is now supported: share keyboard, mouse,
+  clipboard (keeping copies marked secret on the Mac), and shared sound
+  (macOS 14.2 or newer), with a Menu Bar icon and LaunchAgent autostart.
+
 - On Linux, reconnecting a mouse or keyboard while Mickey is running no
   longer requires restarting Mickey.
 

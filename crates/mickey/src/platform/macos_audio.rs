@@ -23,6 +23,9 @@ const K_PCM_FLAG_IS_SIGNED_INT: u32 = 1 << 2;
 const K_PCM_FLAG_IS_PACKED: u32 = 1 << 3;
 const K_PCM_FLAG_IS_NON_INTERLEAVED: u32 = 1 << 5;
 
+const K_AUDIO_OBJECT_SYSTEM_OBJECT: u32 = 1;
+const K_AUDIO_OBJECT_UNKNOWN: u32 = 0;
+const K_AUDIO_HARDWARE_PROPERTY_TRANSLATE_PID_TO_PROCESS_OBJECT: u32 = u32::from_be_bytes(*b"id2p");
 const K_AUDIO_TAP_PROPERTY_UID: u32 = u32::from_be_bytes(*b"tuid");
 const K_AUDIO_TAP_PROPERTY_FORMAT: u32 = u32::from_be_bytes(*b"tfmt");
 const K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL: u32 = u32::from_be_bytes(*b"glob");
@@ -37,10 +40,6 @@ const CAPTURE_QUEUE_FRAMES: usize = 40;
 /// `CATapUnmuted = 0`, `CATapMuted = 1`.
 const CA_TAP_UNMUTED: isize = 0;
 const CA_TAP_MUTED: isize = 1;
-/// After 10 s (2000 x 5 ms) of all-zero frames on a muted tap without ever
-/// seeing a non-zero sample, unmute local speakers so denied System Audio
-/// Recording permission never traps the Mac in silence.
-const MUTED_ZERO_LIMIT_FRAMES: usize = 2000;
 /// 40 x 50 ms = 2 s without any IOProc callback indicates the output device
 /// disappeared or CoreAudio stopped calling the IOProc.
 const MAX_STALL_TIMEOUTS: usize = 40;
@@ -528,30 +527,32 @@ impl Drop for TapHandle {
 /// Core Audio Process Tap system-audio recorder.
 pub struct TapRecorder {
     handle: Option<TapHandle>,
-    diverted: bool,
-    saw_signal: bool,
-    muted_zero_frames: usize,
+    /// When speaker diversion (`CATapMuted`) is requested, we open the tap
+    /// unmuted first and only reopen it muted once the first non-zero sample
+    /// arrives. That proves System Audio Recording permission was granted so
+    /// denied permission never mutes the Mac into silence, while startup
+    /// silence never undoes diversion (#589).
+    pending_mute: bool,
     consecutive_timeouts: usize,
 }
 
 impl TapRecorder {
     pub fn open(diverted: bool) -> Result<Self, String> {
-        let handle = Self::open_handle(diverted)?;
+        let handle = Self::open_handle(false)?;
         Ok(Self {
             handle: Some(handle),
-            diverted,
-            saw_signal: false,
-            muted_zero_frames: 0,
+            pending_mute: diverted,
             consecutive_timeouts: 0,
         })
     }
 
-    fn open_handle(diverted: bool) -> Result<TapHandle, String> {
+    fn open_handle(muted: bool) -> Result<TapHandle, String> {
         let (create_tap, destroy_tap) = lookup_process_tap_fns().ok_or_else(|| {
             "CoreAudio Process Taps require macOS 14.2 or newer (AudioHardwareCreateProcessTap unavailable)"
                 .to_string()
         })?;
-        let tap_id = create_process_tap(create_tap, diverted)?;
+        let exclude_self = self_audio_process_object();
+        let tap_id = create_process_tap(create_tap, muted, exclude_self)?;
         let result = Self::attach_aggregate(tap_id, destroy_tap);
         if result.is_err() {
             // SAFETY: `tap_id` was created above and must not leak on error.
@@ -628,10 +629,9 @@ impl TapRecorder {
     /// - If CoreAudio stops invoking the IOProc for 2 s (e.g. the output device
     ///   disappeared), returns an error so the caller cleans up instead of
     ///   staying silent forever.
-    /// - If a muted tap (`diverted == true`) produces 10 s of pure zeros
-    ///   without ever receiving audio (the behaviour macOS uses when System
-    ///   Audio Recording permission is denied), falls back to an unmuted tap
-    ///   so local speakers are not left silently muted.
+    /// - When speaker diversion was requested (`pending_mute == true`), the tap
+    ///   opens unmuted and switches to `CATapMuted` on the first non-zero
+    ///   sample (#589).
     pub fn read(&mut self) -> Result<Option<[u8; PCM_BYTES]>, String> {
         let Some(handle) = &self.handle else {
             return Err("CoreAudio capture is closed".into());
@@ -639,14 +639,8 @@ impl TapRecorder {
         match handle.rx.recv_timeout(Duration::from_millis(50)) {
             Ok(pcm) => {
                 self.consecutive_timeouts = 0;
-                if pcm.iter().any(|&b| b != 0) {
-                    self.saw_signal = true;
-                    self.muted_zero_frames = 0;
-                } else if self.diverted && !self.saw_signal {
-                    self.muted_zero_frames += 1;
-                    if self.muted_zero_frames >= MUTED_ZERO_LIMIT_FRAMES {
-                        self.fallback_unmute()?;
-                    }
+                if self.pending_mute && pcm.iter().any(|&b| b != 0) {
+                    self.promote_to_muted()?;
                 }
                 Ok(Some(pcm))
             }
@@ -667,21 +661,13 @@ impl TapRecorder {
         }
     }
 
-    /// Tears down the muted tap (immediately unmuting local speakers) and
-    /// reopens an unmuted tap with a clear warning on stderr.
-    fn fallback_unmute(&mut self) -> Result<(), String> {
-        eprintln!(
-            "mickey: 10 s of silence while speakers are muted — unmuting local speakers \
-             (if System Audio Recording permission was denied, grant it in System Settings > \
-             Privacy & Security > Screen & System Audio Recording)"
-        );
-        // Drop the muted handle first so local speakers unmute immediately even
-        // if reopening fails.
-        self.handle = None;
-        self.diverted = false;
-        self.muted_zero_frames = 0;
+    /// Reopens the tap with `CATapMuted` once non-zero audio confirms that
+    /// System Audio Recording permission was granted (#589).
+    fn promote_to_muted(&mut self) -> Result<(), String> {
+        self.pending_mute = false;
         self.consecutive_timeouts = 0;
-        self.handle = Some(Self::open_handle(false)?);
+        self.handle = None;
+        self.handle = Some(Self::open_handle(true)?);
         Ok(())
     }
 }
@@ -764,6 +750,51 @@ unsafe fn ns_int(value: i32) -> *mut c_void {
     }
 }
 
+unsafe fn ns_u32(value: u32) -> *mut c_void {
+    type F = unsafe extern "C" fn(*mut c_void, *mut c_void, u32) -> *mut c_void;
+    // SAFETY: `NSNumber` responds to `numberWithUnsignedInt:` (used for `AudioObjectID` elements).
+    unsafe {
+        let f: F = std::mem::transmute(objc_msgSend as *const ());
+        f(
+            objc_cls(c"NSNumber"),
+            objc_sel(c"numberWithUnsignedInt:"),
+            value,
+        )
+    }
+}
+
+/// Looks up CoreAudio's `AudioObjectID` for Mickey's own PID so the global
+/// Process Tap can exclude Mickey's own playback and avoid echoing peer audio
+/// back. Returns `None` if CoreAudio has not registered an audio process object
+/// for this PID yet.
+fn self_audio_process_object() -> Option<u32> {
+    let addr = AudioObjectPropertyAddress {
+        selector: K_AUDIO_HARDWARE_PROPERTY_TRANSLATE_PID_TO_PROCESS_OBJECT,
+        scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+        element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+    };
+    let pid = std::process::id() as i32;
+    let mut process_obj: u32 = K_AUDIO_OBJECT_UNKNOWN;
+    let mut size = size_of::<u32>() as u32;
+    // SAFETY: `pid` is a `pid_t` (`i32`) qualifier and `process_obj` is a
+    // writable `AudioObjectID` (`u32`) of `size` bytes.
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            K_AUDIO_OBJECT_SYSTEM_OBJECT,
+            &addr,
+            size_of::<i32>() as u32,
+            (&raw const pid).cast(),
+            &mut size,
+            (&raw mut process_obj).cast(),
+        )
+    };
+    if status == 0 && process_obj != K_AUDIO_OBJECT_UNKNOWN {
+        Some(process_obj)
+    } else {
+        None
+    }
+}
+
 unsafe fn dict_set(dict: *mut c_void, key: &str, value: *mut c_void) {
     type F = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void);
     // SAFETY: `dict` is an `NSMutableDictionary`.
@@ -775,7 +806,10 @@ unsafe fn dict_set(dict: *mut c_void, key: &str, value: *mut c_void) {
 
 /// Constructs and retains a configured `CATapDescription` inside the caller's
 /// autorelease pool. Caller must send `release` to the returned object.
-unsafe fn build_tap_description(diverted: bool) -> Result<*mut c_void, String> {
+unsafe fn build_tap_description(
+    muted: bool,
+    exclude_process: Option<u32>,
+) -> Result<*mut c_void, String> {
     // SAFETY: all class/selector names match `<CoreAudio/CATapDescription.h>`
     // (`privateTap` explicitly declares `setter=setPrivate:`).
     unsafe {
@@ -785,12 +819,19 @@ unsafe fn build_tap_description(diverted: bool) -> Result<*mut c_void, String> {
                 "CoreAudio Process Taps (CATapDescription) require macOS 14.2 or newer".into(),
             );
         }
-        let empty = msg_id(objc_cls(c"NSArray"), objc_sel(c"array"));
+        let excluded = match exclude_process {
+            Some(obj_id) => msg_id_id(
+                objc_cls(c"NSArray"),
+                objc_sel(c"arrayWithObject:"),
+                ns_u32(obj_id),
+            ),
+            None => msg_id(objc_cls(c"NSArray"), objc_sel(c"array")),
+        };
         let alloc = msg_id(tap_cls, objc_sel(c"alloc"));
         let desc = msg_id_id(
             alloc,
             objc_sel(c"initStereoGlobalTapButExcludeProcesses:"),
-            empty,
+            excluded,
         );
         if desc.is_null() {
             return Err("failed to initialize CATapDescription".into());
@@ -800,22 +841,22 @@ unsafe fn build_tap_description(diverted: bool) -> Result<*mut c_void, String> {
         msg_void_isize(
             desc,
             objc_sel(c"setMuteBehavior:"),
-            if diverted {
-                CA_TAP_MUTED
-            } else {
-                CA_TAP_UNMUTED
-            },
+            if muted { CA_TAP_MUTED } else { CA_TAP_UNMUTED },
         );
         Ok(desc)
     }
 }
 
-fn create_process_tap(create_tap: CreateProcessTapFn, diverted: bool) -> Result<u32, String> {
+fn create_process_tap(
+    create_tap: CreateProcessTapFn,
+    muted: bool,
+    exclude_process: Option<u32>,
+) -> Result<u32, String> {
     // SAFETY: constructs a `CATapDescription` via CoreAudio's Objective-C API
     // inside an autorelease pool and passes it to `create_tap`.
     unsafe {
         let pool = objc_autoreleasePoolPush();
-        let desc = match build_tap_description(diverted) {
+        let desc = match build_tap_description(muted, exclude_process) {
             Ok(desc) => desc,
             Err(err) => {
                 objc_autoreleasePoolPop(pool);
@@ -1016,10 +1057,12 @@ mod tests {
     fn catap_description_selectors_succeed_at_runtime() {
         type MsgBool = unsafe extern "C" fn(*mut c_void, *mut c_void) -> bool;
         type MsgIsize = unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize;
+        type MsgUsize = unsafe extern "C" fn(*mut c_void, *mut c_void) -> usize;
         type ReleaseFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
-        // SAFETY: exercises real Objective-C `CATapDescription` construction
-        // and property selectors (`setName:`, `setPrivate:`, `setMuteBehavior:`)
-        // without opening a hardware tap or triggering TCC prompts.
+        // SAFETY: exercises real Objective-C `CATapDescription` construction,
+        // property selectors (`setName:`, `setPrivate:`, `setMuteBehavior:`),
+        // and excluded process lists without opening a hardware tap or
+        // triggering TCC prompts.
         unsafe {
             let pool = objc_autoreleasePoolPush();
             if objc_cls(c"CATapDescription").is_null() {
@@ -1028,14 +1071,24 @@ mod tests {
             }
             let get_bool: MsgBool = std::mem::transmute(objc_msgSend as *const ());
             let get_isize: MsgIsize = std::mem::transmute(objc_msgSend as *const ());
+            let get_usize: MsgUsize = std::mem::transmute(objc_msgSend as *const ());
             let release: ReleaseFn = std::mem::transmute(objc_msgSend as *const ());
 
-            for (diverted, expected_mute) in [(false, CA_TAP_UNMUTED), (true, CA_TAP_MUTED)] {
-                let desc = build_tap_description(diverted).expect("build CATapDescription");
+            for (muted, excluded, expected_mute, expected_count) in [
+                (false, None, CA_TAP_UNMUTED, 0usize),
+                (true, Some(42u32), CA_TAP_MUTED, 1usize),
+            ] {
+                let desc = build_tap_description(muted, excluded).expect("build CATapDescription");
                 assert!(get_bool(desc, objc_sel(c"isPrivate")));
                 assert_eq!(get_isize(desc, objc_sel(c"isMuted")), expected_mute);
+                let processes = msg_id(desc, objc_sel(c"processes"));
+                assert!(!processes.is_null());
+                assert_eq!(get_usize(processes, objc_sel(c"count")), expected_count);
                 release(desc, objc_sel(c"release"));
             }
+            // Smoke-test CoreAudio PID translation without assuming a playback
+            // object is currently registered for the test binary.
+            let _ = self_audio_process_object();
             objc_autoreleasePoolPop(pool);
         }
     }
