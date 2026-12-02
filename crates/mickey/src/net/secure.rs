@@ -51,6 +51,11 @@ pub struct Link {
 }
 
 impl Link {
+    /// The concrete address used by this connection.
+    pub fn peer_addr(&self) -> io::Result<std::net::SocketAddr> {
+        self.stream.peer_addr()
+    }
+
     /// Runs the handshake as the side that connected (the source).
     pub fn initiate(stream: TcpStream, identity: &Identity) -> io::Result<Link> {
         let handshake = builder(identity)?.build_initiator().map_err(noise_error)?;

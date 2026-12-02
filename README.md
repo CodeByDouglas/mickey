@@ -334,6 +334,11 @@ The settings window writes `config.toml` for you
 and follows it when another PC rewrites it. Editing it by hand works too;
 restart Mickey afterwards, or run `mickey arranged` after changing positions.
 
+The `address` field in `[[peer]]` accepts a hostname and port, such as
+`desktop.example.org:4242`, as well as IPv4 and bracketed IPv6 addresses.
+Mickey resolves the name again when reconnecting and still checks the
+peer's pairing key.
+
 ### Updating
 
 When a newer Mickey is out, the tray's menu starts with **Update to

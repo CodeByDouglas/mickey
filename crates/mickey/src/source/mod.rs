@@ -295,13 +295,7 @@ pub fn run(
     // needed: one that hangs (frozen, or waiting for its owner to answer
     // a pair window) never holds up the others. Links arrive on `back`.
     for (index, peer) in peers.iter().enumerate() {
-        connect_first(
-            index,
-            peer.name.clone(),
-            peer.address,
-            &shared,
-            &back_sender,
-        );
+        connect_first(index, peer, &shared, &back_sender);
     }
     // The clipboard follows the keyboard (PRD 0011), over data links.
     let data_links = keeper
@@ -441,11 +435,15 @@ pub fn run(
                         && !peers
                             .iter()
                             .any(|other| other.key.as_ref() == Some(link.peer_key()))
-                        && shared.trusted.lock_anyway().can_replace_key(
-                            &key,
-                            link.peer_key(),
-                            peer.address.ip(),
-                        );
+                        // The address this link reached: a hostname peer
+                        // may not have one saved yet.
+                        && link.peer_addr().is_ok_and(|address| {
+                            shared.trusted.lock_anyway().can_replace_key(
+                                &key,
+                                link.peer_key(),
+                                address.ip(),
+                            )
+                        });
                     if !replace || !save_key(&peer.name, link.peer_key()) {
                         println!(
                             "mickey: {} answered with another PC's key; refused. If it was reinstalled, remove it in the settings and connect again",
@@ -461,14 +459,9 @@ pub fn run(
                 }
             }
             read_peer(index, &link, &pong_sender, start);
-            if let Some(data_links) = &data_links {
-                open_data_link(
-                    index,
-                    peers[index].address,
-                    *link.peer_key(),
-                    &shared,
-                    data_links,
-                );
+            peers[index].address = link.peer_addr().ok();
+            if let (Some(data_links), Some(address)) = (&data_links, peers[index].address) {
+                open_data_link(index, address, *link.peer_key(), &shared, data_links);
             }
             peers[index].key = Some(*link.peer_key());
             peers[index].new_key = false;
@@ -970,12 +963,17 @@ pub fn run(
             if let Some(updates) = &updates {
                 updates.heard(&version);
             }
-            for peer in peers.iter_mut().filter(|peer| peer.address.ip() == from) {
+            for peer in peers
+                .iter_mut()
+                .filter(|peer| peer.address.is_some_and(|address| address.ip() == from))
+            {
                 peer.version = Some(version.clone());
             }
         }
         if let Some((from, position)) = placed
-            && let Some(index) = peers.iter().position(|peer| peer.address.ip() == from)
+            && let Some(index) = peers
+                .iter()
+                .position(|peer| peer.address.is_some_and(|address| address.ip() == from))
         {
             positions[index] = Some(position);
             save_position(&peers[index].name, position);
@@ -1004,7 +1002,7 @@ pub fn run(
         if let Some((address, name, reply)) = connecting {
             // The owner is connecting a PC now: it may answer back.
             trust::open_pairing();
-            let known = peers.iter().position(|peer| peer.address == address);
+            let known = peers.iter().position(|peer| peer.address == Some(address));
             let paired = known.is_some_and(|i| peers[i].key.is_some());
             let answer = if let (false, Some(left)) = (paired, trust::refused_for(address.ip())) {
                 format!(
@@ -1017,7 +1015,7 @@ pub fn run(
                         ]
                     )
                 )
-            } else if shared.pairing.lock_anyway().contains(&address) {
+            } else if shared.pairing.lock_anyway().contains(&address.into()) {
                 // Its first connection is still waiting for an answer: a
                 // second one would show a second window with another code.
                 format!("error: already pairing with {address}: answer the windows on both PCs")
@@ -1025,7 +1023,7 @@ pub fn run(
                 // Listed but never paired (its code was refused, or it
                 // never answered): pair again, under the name it has.
                 let name = peers[index].name.clone();
-                connect_first(index, name.clone(), address, &shared, &back_sender);
+                connect_first(index, &peers[index], &shared, &back_sender);
                 format!(
                     "ok: {}",
                     mickey_config::i18n::tf("messages.pairing_with", &[("name", &name)])
@@ -1044,7 +1042,7 @@ pub fn run(
                         let name = peers[index].name.clone();
                         names.push(name.clone());
                         // Pairs: the code shows on both PCs.
-                        connect_first(index, name.clone(), address, &shared, &back_sender);
+                        connect_first(index, &peers[index], &shared, &back_sender);
                         format!(
                             "ok: {}",
                             mickey_config::i18n::tf("messages.pairing_with", &[("name", &name)])
@@ -1058,7 +1056,7 @@ pub fn run(
         if let Some((lines, from)) = heard_hotkeys {
             let who = peers
                 .iter()
-                .find(|peer| peer.address.ip() == from)
+                .find(|peer| peer.address.is_some_and(|address| address.ip() == from))
                 .map_or_else(|| from.to_string(), |peer| peer.name.clone());
             offer_hotkeys(lines, &who, &wake);
         }
@@ -1097,7 +1095,13 @@ pub fn run(
             && let Some(index) = join(member, &by, &shared, &mut peers, &mut positions)
         {
             names.push(peers[index].name.clone());
-            reconnect(index, peers[index].address, &shared, &back_sender);
+            reconnect(
+                index,
+                peers[index].endpoint.clone(),
+                peers[index].key,
+                &shared,
+                &back_sender,
+            );
         }
         if let Some((members, by)) = heard_map {
             let joined = take_map(
@@ -1111,7 +1115,13 @@ pub fn run(
             );
             for index in joined {
                 names.push(peers[index].name.clone());
-                reconnect(index, peers[index].address, &shared, &back_sender);
+                reconnect(
+                    index,
+                    peers[index].endpoint.clone(),
+                    peers[index].key,
+                    &shared,
+                    &back_sender,
+                );
             }
         }
         // Share the group map when the PCs online changed (one came, or
@@ -1133,7 +1143,7 @@ pub fn run(
                     Some(group::Member {
                         key: peer.key?,
                         name: peer.name.clone(),
-                        address: peer.address,
+                        address: peer.address?,
                         position: *position,
                     })
                 })
@@ -1244,7 +1254,13 @@ pub fn run(
                 grabbed = None;
                 println!("{}", mickey_config::i18n::t("messages.focus_back"));
             });
-            reconnect(index, peers[index].address, &shared, &back_sender);
+            reconnect(
+                index,
+                peers[index].endpoint.clone(),
+                peers[index].key,
+                &shared,
+                &back_sender,
+            );
         }
     }
     Err(mickey_config::i18n::t("messages.every_device_gone").into())

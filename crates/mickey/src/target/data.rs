@@ -161,7 +161,7 @@ fn on_payload(
             let lines = text.to_string();
             let _ = target_news.send(source::TargetNews::Hotkeys { lines, from });
         }
-        group::AUDIO_KEY => audio::heard_key(text, from, &config::peer_name_or_address(from)),
+        group::AUDIO_KEY => audio::heard_key(text, from, &config::peer_name_or_address(from), &by),
         group::AUDIO => {
             let _ = target_news.send(source::TargetNews::Audio(text.to_string()));
         }
