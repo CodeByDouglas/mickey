@@ -26,7 +26,7 @@ jobs:
           rustup default stable
       - name: PulseAudio's headers (shared audio, PRD 0012)
         if: runner.os == 'Linux'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq libpulse-dev
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libpulse-dev libudev-dev
       - run: cargo fmt --check
       # Hard rule 6: `unsafe` only in crates/mickey/src/platform/.
       - name: unsafe only in platform/
