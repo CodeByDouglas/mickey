@@ -13,6 +13,10 @@ only: no arrows or emoji, which Mickey's font may not have.
 
 - Saved peer addresses can use a DNS hostname and port. Mickey resolves the
   name again whenever it reconnects.
+- On x86_64 Linux, Nix users can run Mickey from its flake or install it
+  through Home Manager.
+- On Linux, reconnecting a mouse or keyboard while Mickey is running no
+  longer requires restarting Mickey.
 
 - Passwords stay on the PC where you copied them: a copy your password
   manager marks as secret (KeePassXC, Bitwarden's desktop app) no longer

@@ -15,9 +15,10 @@ use crate::platform::linux::{Device, RawEvent};
 use crate::threads::LockAnyway;
 use mickey_config as config;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const EV_SYN: u16 = 0;
@@ -49,7 +50,7 @@ const FALLBACK_UNITS_PER_MM: i32 = 10;
 const TYPING_WINDOW: Duration = Duration::from_millis(500);
 
 /// When a key was last pressed, on any of this PC's devices.
-type LastKey = Arc<Mutex<Option<Instant>>>;
+pub(super) type LastKey = Arc<Mutex<Option<Instant>>>;
 /// Wake an idle reader once a second so it never stalls on a gone device,
 /// and a touchpad with no events still sees its tap timers tick.
 const IDLE_WAKE: Duration = Duration::from_secs(1);
@@ -61,7 +62,10 @@ pub enum Kind {
     Touchpad,
 }
 
+pub(super) type Keyboard = Arc<Mutex<Weak<Device>>>;
+
 pub struct Found {
+    pub path: PathBuf,
     pub device: Arc<Device>,
     pub name: String,
     pub kind: Kind,
@@ -83,7 +87,7 @@ pub struct Found {
 /// right now is root's until udev hands it to the `input` group, and
 /// `mickey run` creates its own virtual device just as it starts. Only if
 /// every device is refused is that the answer.
-pub fn find_devices() -> io::Result<Vec<Found>> {
+pub fn find_devices(known: impl Fn(&Path) -> bool) -> io::Result<Vec<Found>> {
     let mut found = Vec::new();
     let mut refused = None;
     for entry in std::fs::read_dir("/dev/input")? {
@@ -92,13 +96,17 @@ pub fn find_devices() -> io::Result<Vec<Found>> {
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.starts_with("event"));
-        if !is_event_node {
+        if !is_event_node || known(&path) {
             continue;
         }
         match classify(&path) {
             Ok(Some(device)) => found.push(device),
             Ok(None) => {}
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => refused = Some(err),
+            // An input node can disappear between listing it and querying its capabilities.
+            Err(err)
+                if err.kind() == io::ErrorKind::NotFound
+                    || err.raw_os_error() == Some(libc::ENODEV) => {}
             Err(err) => return Err(err),
         }
     }
@@ -140,6 +148,7 @@ fn classify(path: &Path) -> io::Result<Option<Found>> {
         }
     }
     Ok(Some(Found {
+        path: path.to_path_buf(),
         name: device.name()?,
         hi_res_wheel: device.supports(EV_REL, REL_WHEEL_HI_RES)?,
         kind,
@@ -152,7 +161,7 @@ fn classify(path: &Path) -> io::Result<Option<Found>> {
 
 /// Marks which touchpads forward to other PCs (`forward = false` in
 /// `config.toml` keeps a touchpad local). Called by the source after
-/// `find_devices`, before `spawn_readers`.
+/// `find_devices`, before starting the reader.
 pub fn set_forward(devices: &mut [Found], touchpad_config: &config::Touchpad) {
     for found in devices {
         if found.kind == Kind::Touchpad {
@@ -193,95 +202,75 @@ pub fn touchpad_settings(config: &config::Touchpad, device: &str) -> Settings {
     }
 }
 
-/// Starts one reader thread per device. A thread ends when its device fails
-/// (e.g. it was unplugged) or the receiver is gone. `config` is the
-/// `[touchpad]` block of `config.toml`: a touchpad is read with the owner's
-/// choices and the desktop's own, a mouse is read as a mouse.
-///
-/// Events go into `events` as any type that can be made from an
-/// `InputEvent`, so the source can share one channel with other wake-ups.
-///
-/// `keyboard` is any keyboard among the devices, so a touchpad's
-/// `disable while typing` can ask whether a key is down on a device other
-/// than its own (the usual case: a touchpad with no keys, a keyboard next
-/// to it). `None` falls back to the touchpad's own keys alone.
-pub fn spawn_readers<T: From<InputEvent> + Send + 'static>(
-    devices: &[Found],
+/// Starts a reader for one device. The handle lets discovery retry a failed reader.
+pub(super) fn spawn_reader<T: From<InputEvent> + Send + 'static>(
+    found: &Found,
     events: Sender<T>,
     config: &config::Touchpad,
-    keyboard: Option<Arc<Device>>,
-) {
-    let last_key = LastKey::default();
-    for found in devices {
-        // A touchpad kept on this PC (`forward = false`) is not grabbed, so
-        // the desktop already moves its cursor; reading it too would send
-        // the same motion to the other PC as well.
-        if found.kind == Kind::Touchpad && !found.forward {
-            continue;
-        }
-        let device = Arc::clone(&found.device);
-        let events = events.clone();
-        let mut translator =
-            Translator::new(found, config, keyboard.clone(), Arc::clone(&last_key));
-        let mut batch = Vec::with_capacity(64);
-        crate::threads::spawn("capture", move || {
-            loop {
-                // Wait for events, but at most until the touchpad's next
-                // tap timer fires, so it gets to run even when the pad is
-                // silent. A keyboard or mouse waits up to `IDLE_WAKE`.
-                let wait = translator.wait_until().unwrap_or(IDLE_WAKE).min(IDLE_WAKE);
-                let mut closed = false;
-                match device.wait(wait) {
-                    Ok(true) => {
-                        // Events available: read one batch. `read_events`
-                        // blocks for the next event if called again, so we
-                        // read only once per `wait` and then let `tick`
-                        // run — that is the whole point of `wait`.
-                        match device.read_events(&mut batch) {
-                            Ok(()) => {}
-                            // Nothing read: the last batch is not sent again.
-                            Err(err) if err.kind() == io::ErrorKind::Interrupted => batch.clear(),
-                            // Unplugged, or a Bluetooth mouse asleep: `wait`
-                            // would keep saying it is readable and this loop
-                            // would spin, so this reader ends, as before.
-                            Err(_) => return translator.let_go(&events),
-                        }
-                        for &raw in &batch {
-                            translator.feed(raw, |event| {
-                                closed |= events.send(T::from(event)).is_err();
-                            });
-                            if closed {
-                                return;
-                            }
-                        }
+    keyboard: Keyboard,
+    last_key: LastKey,
+    running: Weak<()>,
+) -> JoinHandle<()> {
+    let device = Arc::clone(&found.device);
+    let mut translator = Translator::new(found, config, keyboard, last_key);
+    let mut batch = Vec::with_capacity(64);
+    crate::threads::spawn("capture", move || {
+        while running.strong_count() != 0 {
+            // Wait for events, but at most until the touchpad's next
+            // tap timer fires, so it gets to run even when the pad is
+            // silent. A keyboard or mouse waits up to `IDLE_WAKE`.
+            let wait = translator.wait_until().unwrap_or(IDLE_WAKE).min(IDLE_WAKE);
+            let mut closed = false;
+            match device.wait(wait) {
+                Ok(true) => {
+                    // Events available: read one batch. `read_events`
+                    // blocks for the next event if called again, so we
+                    // read only once per `wait` and then let `tick`
+                    // run — that is the whole point of `wait`.
+                    match device.read_events(&mut batch) {
+                        Ok(()) => {}
+                        // Nothing read: the last batch is not sent again.
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => batch.clear(),
+                        // Unplugged, or a Bluetooth mouse asleep: `wait`
+                        // would keep saying it is readable and this loop
+                        // would spin, so this reader ends, as before.
+                        Err(_) => return translator.let_go(&events),
                     }
-                    Ok(false) => {
-                        // A timeout: no events, but time may have
-                        // advanced enough to fire a tap's release.
-                    }
-                    // A signal, or a passing failure of `poll` itself (out of
-                    // memory): wait a moment and ask again. Ending here would
-                    // stop the keyboard's reader, and with it the hotkey home,
-                    // while the keyboard is grabbed; a gone device ends at
-                    // its read instead.
-                    Err(err) => {
-                        if err.kind() != io::ErrorKind::Interrupted {
-                            std::thread::sleep(Duration::from_millis(50));
+                    for &raw in &batch {
+                        translator.feed(raw, |event| {
+                            closed |= events.send(T::from(event)).is_err();
+                        });
+                        if closed {
+                            return;
                         }
                     }
                 }
-                // Whether on a timeout or after a report: give the touchpad
-                // its tick, so a tap whose time is up lets go of its button
-                // even when the pad sends nothing more.
-                translator.tick(|event| {
-                    closed |= events.send(T::from(event)).is_err();
-                });
-                if closed {
-                    return;
+                Ok(false) => {
+                    // A timeout: no events, but time may have
+                    // advanced enough to fire a tap's release.
+                }
+                // A signal, or a passing failure of `poll` itself (out of
+                // memory): wait a moment and ask again. Ending here would
+                // stop the keyboard's reader, and with it the hotkey home,
+                // while the keyboard is grabbed; a gone device ends at
+                // its read instead.
+                Err(err) => {
+                    if err.kind() != io::ErrorKind::Interrupted {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
                 }
             }
-        });
-    }
+            // Whether on a timeout or after a report: give the touchpad
+            // its tick, so a tap whose time is up lets go of its button
+            // even when the pad sends nothing more.
+            translator.tick(|event| {
+                closed |= events.send(T::from(event)).is_err();
+            });
+            if closed {
+                return;
+            }
+        }
+    })
 }
 
 /// Raw evdev events to `InputEvent`s, for one device. Motion and wheel
@@ -292,9 +281,9 @@ struct Translator {
     hi_res_wheel: bool,
     touchpad: Option<Touchpad>,
     /// A keyboard, so a touchpad's `disable while typing` can ask whether a
-    /// key is down on a device other than its own. `None` when this device
-    /// is not a touchpad or no keyboard is shared with the reader.
-    keyboard: Option<Arc<Device>>,
+    /// key is down on a device other than its own. Discovery updates the
+    /// weak reference as keyboards attach and detach.
+    keyboard: Keyboard,
     /// The reader's epoch, the same one the touchpad's `Duration` clock
     /// uses. Stored as an `Instant` so the monotonic clock is kept.
     start: Instant,
@@ -311,7 +300,7 @@ impl Translator {
     fn new(
         found: &Found,
         config: &config::Touchpad,
-        keyboard: Option<Arc<Device>>,
+        keyboard: Keyboard,
         last_key: LastKey,
     ) -> Translator {
         let touchpad = (found.kind == Kind::Touchpad).then(|| {
@@ -356,7 +345,8 @@ impl Translator {
             .is_some_and(|at| at.elapsed() < TYPING_WINDOW)
             || self
                 .keyboard
-                .as_ref()
+                .lock_anyway()
+                .upgrade()
                 .is_some_and(|kb| kb.any_key_down().unwrap_or(false))
     }
 
@@ -481,7 +471,7 @@ mod tests {
         Translator {
             hi_res_wheel: false,
             touchpad: None,
-            keyboard: None,
+            keyboard: Keyboard::default(),
             start: Instant::now(),
             last_key,
             dx: 0,

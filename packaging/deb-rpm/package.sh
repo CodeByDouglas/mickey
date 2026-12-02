@@ -46,7 +46,7 @@ Package: mickey
 Version: $version
 Architecture: amd64
 Maintainer: Eduardo Mello <102185386+EduardoMG12@users.noreply.github.com>
-Depends: libc6 (>= 2.35), libpulse0
+Depends: libc6 (>= 2.35), libpulse0, libudev1
 Section: utils
 Priority: optional
 Homepage: https://github.com/EduardoMG12/mickey
@@ -72,6 +72,7 @@ License: GPL-3.0-or-later
 URL: https://github.com/EduardoMG12/mickey
 Requires: glibc >= 2.35
 Requires: pulseaudio-libs
+Requires: libudev.so.1()(64bit)
 AutoReqProv: no
 
 %description

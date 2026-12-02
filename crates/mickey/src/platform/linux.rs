@@ -167,22 +167,37 @@ impl Device {
         Ok(written as usize)
     }
 
+    /// Whether the open device is still the node at this path. Linux can reuse
+    /// the event number after unplugging, so compare the underlying inodes.
+    pub fn still_at(&self, path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        self.file
+            .metadata()
+            .ok()
+            .zip(path.metadata().ok())
+            .is_some_and(|(opened, current)| {
+                opened.dev() == current.dev() && opened.ino() == current.ino()
+            })
+    }
+
     /// Takes the device away from the desktop until the guard is dropped.
-    pub fn grab(&self) -> io::Result<Grab<'_>> {
+    pub fn grab(self: &std::sync::Arc<Self>) -> io::Result<Grab> {
         set_grab(&self.file, true)?;
-        Ok(Grab { file: &self.file })
+        Ok(Grab {
+            device: self.clone(),
+        })
     }
 }
 
 /// Releases the grab when dropped, including during a panic. If the process
 /// is killed, the kernel releases it when the file is closed.
-pub struct Grab<'a> {
-    file: &'a File,
+pub struct Grab {
+    device: std::sync::Arc<Device>,
 }
 
-impl Drop for Grab<'_> {
+impl Drop for Grab {
     fn drop(&mut self) {
-        if let Err(err) = set_grab(self.file, false) {
+        if let Err(err) = set_grab(&self.device.file, false) {
             eprintln!("mickey: failed to release the grab: {err}");
         }
     }

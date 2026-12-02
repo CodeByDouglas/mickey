@@ -334,6 +334,11 @@ The settings window writes `config.toml` for you
 and follows it when another PC rewrites it. Editing it by hand works too;
 restart Mickey afterwards, or run `mickey arranged` after changing positions.
 
+The `address` field in `[[peer]]` accepts a hostname and port, such as
+`desktop.example.org:4242`, as well as IPv4 and bracketed IPv6 addresses.
+Mickey resolves the name again when reconnecting and still checks the
+peer's pairing key.
+
 ### Updating
 
 When a newer Mickey is out, the tray's menu starts with **Update to
@@ -480,18 +485,36 @@ open source by [SignPath.io](https://about.signpath.io), certificate by
   `sha256sum -c SHA256SUMS`. Mickey makes the same two checks before it
   installs an update.
 
-### Saved peer addresses
+## Nix
 
-The `address` field in `[[peer]]` accepts a hostname and port, such as
-`desktop.example.org:4242`, as well as IPv4 and bracketed IPv6 addresses.
-Mickey resolves the name again when reconnecting and still checks the
-peer's pairing key.
+On x86_64 Linux, try Mickey directly from the flake:
+
+```sh
+nix run github:EduardoMG12/mickey -- --help
+nix run github:EduardoMG12/mickey -- settings
+```
+
+With Home Manager, add `github:EduardoMG12/mickey` as a flake input, import
+`inputs.mickey.homeManagerModules.default` in the home configuration and set
+`programs.mickey.enable = true;`. The service starts with the graphical
+session. The Settings app manages the writable configuration and pairing.
+
+On NixOS, the account needs access to the Linux input devices. The existing
+[udev rule](packaging/linux/99-mickey-uinput.rules) is included in the package.
+Add `inputs.mickey.packages.x86_64-linux.default` to `services.udev.packages`
+and add the account that runs Mickey to the `input` group. The group can read
+all input events. Log out and back in after changing group membership.
+
+For development, run `nix develop` from a checkout, then `cargo test --workspace`.
+The Nix integration is maintained by [@pschmitt](https://github.com/pschmitt).
 
 ## Build from source
 
 Needs [Rust](https://rustup.rs), and on Linux PulseAudio's headers for
 shared audio (`libpulse-dev` on Debian and Ubuntu, `pulseaudio-libs-devel`
-on Fedora; Arch's `libpulse` has them). On Linux you can build both; the
+on Fedora; Arch's `libpulse` has them). Input hotplug also needs libudev
+headers (`libudev-dev` on Debian and Ubuntu, `systemd-devel` on Fedora,
+and `systemd-libs` on Arch). On Linux you can build both; the
 Windows programs are cross-compiled:
 
 ```sh
