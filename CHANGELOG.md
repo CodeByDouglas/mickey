@@ -11,6 +11,8 @@ only: no arrows or emoji, which Mickey's font may not have.
 
 ## Unreleased
 
+- On x86_64 Linux, Nix users can run Mickey from its flake or install it
+  through Home Manager.
 - On Linux, reconnecting a mouse or keyboard while Mickey is running no
   longer requires restarting Mickey.
 
