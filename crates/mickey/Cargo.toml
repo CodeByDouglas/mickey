@@ -57,6 +57,7 @@ windows = { version = "0.62", features = ["Win32_Media_Audio", "Win32_Media_Audi
 # 0015), whose value differs between CPU architectures. Already in the
 # tree through many crates.
 libc = "0.2"
+udev = "0.9"
 # Desktops other than Hyprland (PRD 0004): the RemoteDesktop portal
 # (ashpd) and libei (reis, pure Rust). Both over async-io, already in the
 # tree through ksni, so no tokio; ashpd's zbus 5 is ksni's too.

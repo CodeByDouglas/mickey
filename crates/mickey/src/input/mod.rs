@@ -23,8 +23,6 @@ use crate::input::event::InputEvent;
 #[cfg(windows)]
 use crate::threads::LockAnyway;
 use mickey_config as config;
-#[cfg(target_os = "linux")]
-use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
 #[cfg(target_os = "linux")]
@@ -44,18 +42,84 @@ pub use windows::cursor_now;
 mod linux {
     use super::*;
     use crate::input::capture;
-    use crate::platform::linux::{Device, Grab};
+    use crate::platform::linux::Grab;
+    use crate::threads::LockAnyway;
+    use async_io::Async;
+    use futures_util::future::{Either, select};
     use mickey_config::i18n;
+    use std::io;
+    use std::os::unix::net::UnixStream;
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::thread::JoinHandle;
 
     pub struct Input {
-        devices: Vec<capture::Found>,
+        running: Arc<()>,
+        // Closing this stream wakes the monitor even when no devices change.
+        hotplug_stop: OnceLock<UnixStream>,
+        devices: Arc<Mutex<Devices>>,
     }
 
-    /// While this lives, the devices are taken from the desktop. A touchpad
-    /// the owner kept local (`forward = false` in `config.toml`) is not in
-    /// the list: it keeps moving this PC's own cursor.
+    struct Attached {
+        found: capture::Found,
+        reader: Option<JoinHandle<()>>,
+        grab: Option<Grab>,
+    }
+
+    #[derive(Default)]
+    struct Devices {
+        attached: Vec<Attached>,
+        grabbed: bool,
+        keyboard: capture::Keyboard,
+        last_key: capture::LastKey,
+    }
+
+    impl Devices {
+        fn remove_detached(&mut self) {
+            self.attached.retain(|device| {
+                !device.reader.as_ref().is_some_and(JoinHandle::is_finished)
+                    && device.found.device.still_at(&device.found.path)
+            });
+        }
+
+        fn add(&mut self, found: capture::Found) -> std::io::Result<()> {
+            let grab = if self.grabbed && found.forward {
+                Some(found.device.grab()?)
+            } else {
+                None
+            };
+            let message = match found.kind {
+                capture::Kind::Keyboard => {
+                    i18n::tf("messages.found_keyboard", &[("name", &found.name)])
+                }
+                capture::Kind::Mouse => i18n::tf("messages.found_mouse", &[("name", &found.name)]),
+                capture::Kind::Touchpad => {
+                    i18n::tf("messages.found_touchpad", &[("name", &found.name)])
+                }
+            };
+            println!("{message}");
+            self.attached.push(Attached {
+                found,
+                reader: None,
+                grab,
+            });
+            Ok(())
+        }
+    }
+
+    /// While this lives, forwarded devices are taken from the desktop,
+    /// including devices that attach while focus is remote.
     pub struct Grabbed<'a> {
-        _grabs: Vec<Grab<'a>>,
+        input: &'a Input,
+    }
+
+    impl Drop for Grabbed<'_> {
+        fn drop(&mut self) {
+            let mut devices = self.input.devices.lock_anyway();
+            devices.grabbed = false;
+            for device in &mut devices.attached {
+                device.grab = None;
+            }
+        }
     }
 
     /// Where the cursor is: a question to Hyprland or the X server,
@@ -72,7 +136,7 @@ mod linux {
         /// may not read them. `touchpad` is the `[touchpad]` block of
         /// `config.toml`: its `forward = false` keeps a touchpad on this PC.
         pub fn open(touchpad: &config::Touchpad) -> Result<Input, String> {
-            let mut devices = capture::find_devices().map_err(|err| match err.kind() {
+            let mut devices = capture::find_devices(|_| false).map_err(|err| match err.kind() {
                 std::io::ErrorKind::PermissionDenied => i18n::t("capture.permission_denied").into(),
                 _ => i18n::tf("capture.cannot_list", &[("err", &err.to_string())]),
             })?;
@@ -80,21 +144,15 @@ mod linux {
                 return Err(i18n::t("capture.no_keyboard").into());
             }
             capture::set_forward(&mut devices, touchpad);
-            for found in &devices {
-                let line = match found.kind {
-                    capture::Kind::Keyboard => {
-                        i18n::tf("messages.found_keyboard", &[("name", &found.name)])
-                    }
-                    capture::Kind::Mouse => {
-                        i18n::tf("messages.found_mouse", &[("name", &found.name)])
-                    }
-                    capture::Kind::Touchpad => {
-                        i18n::tf("messages.found_touchpad", &[("name", &found.name)])
-                    }
-                };
-                println!("{line}");
+            let mut state = Devices::default();
+            for found in devices {
+                state.add(found).map_err(|err| err.to_string())?;
             }
-            Ok(Input { devices })
+            Ok(Input {
+                running: Arc::new(()),
+                hotplug_stop: OnceLock::new(),
+                devices: Arc::new(Mutex::new(state)),
+            })
         }
 
         pub fn start<T: From<InputEvent> + Send + 'static>(
@@ -102,46 +160,136 @@ mod linux {
             events: Sender<T>,
             touchpad: &config::Touchpad,
         ) -> Result<(), String> {
-            // A keyboard the touchpad's `disable while typing` can ask
-            // about: the first keyboard among the devices. None when this
-            // PC has no keyboard (a tablet with a touchpad, say).
-            let keyboard: Option<Arc<Device>> = self
-                .devices
-                .iter()
-                .find(|found| found.kind == capture::Kind::Keyboard)
-                .map(|found| Arc::clone(&found.device));
-            capture::spawn_readers(&self.devices, events, touchpad, keyboard);
+            let devices = Arc::clone(&self.devices);
+            let running = Arc::downgrade(&self.running);
+            let touchpad = touchpad.clone();
+            let start_readers = move |state: &mut Devices, touchpad: &config::Touchpad| {
+                *state.keyboard.lock_anyway() = state
+                    .attached
+                    .iter()
+                    .find(|device| device.found.kind == capture::Kind::Keyboard)
+                    .map_or_else(Default::default, |device| {
+                        Arc::downgrade(&device.found.device)
+                    });
+                for device in &mut state.attached {
+                    if device.found.forward && device.reader.is_none() {
+                        device.reader = Some(capture::spawn_reader(
+                            &device.found,
+                            events.clone(),
+                            touchpad,
+                            Arc::clone(&state.keyboard),
+                            Arc::clone(&state.last_key),
+                            running.clone(),
+                        ));
+                    }
+                }
+            };
+            start_readers(&mut devices.lock_anyway(), &touchpad);
+            let (stop, stopped) = UnixStream::pair().map_err(|err| err.to_string())?;
+            self.hotplug_stop
+                .set(stop)
+                .map_err(|_| "input hotplug monitor already started".to_string())?;
+            crate::threads::spawn("input hotplug", move || {
+                let refresh = || {
+                    let mut state = devices.lock_anyway();
+                    state.remove_detached();
+                    match capture::find_devices(|path| {
+                        state
+                            .attached
+                            .iter()
+                            .any(|device| device.found.path == path)
+                    }) {
+                        Ok(mut found) => {
+                            capture::set_forward(&mut found, &touchpad);
+                            for device in found {
+                                if let Err(err) = state.add(device) {
+                                    eprintln!("mickey: cannot grab a new input device: {err}");
+                                }
+                            }
+                        }
+                        Err(err) => eprintln!("mickey: cannot rescan input devices: {err}"),
+                    }
+                    start_readers(&mut state, &touchpad);
+                };
+                if let Err(err) = watch_devices(stopped, refresh) {
+                    eprintln!("mickey: input hotplug monitor stopped: {err}");
+                }
+            });
             Ok(())
         }
 
         pub fn any_key_down(&self) -> bool {
-            self.devices
+            let devices = self.devices.lock_anyway();
+            devices
+                .attached
                 .iter()
-                .any(|found| found.device.any_key_down().unwrap_or(true))
+                .any(|device| device.found.device.any_key_down().unwrap_or(true))
         }
 
         pub fn button_down(&self) -> bool {
-            self.devices
+            let devices = self.devices.lock_anyway();
+            devices
+                .attached
                 .iter()
-                .any(|found| found.device.button_down().unwrap_or(true))
+                .any(|device| device.found.device.button_down().unwrap_or(true))
         }
 
-        /// Takes every input device from the desktop. A touchpad kept local (`forward = false`) is not grabbed: its
-        /// events keep reaching this PC's own cursor while the keyboard
-        /// and mouse go to another PC.
+        /// Takes the forwarded devices from the desktop until focus returns.
         pub fn grab(&self) -> Result<Grabbed<'_>, String> {
-            let grabs = self
-                .devices
+            let mut devices = self.devices.lock_anyway();
+            devices.remove_detached();
+            // Collect first so a failed grab releases the earlier grabs.
+            let grabs = devices
+                .attached
                 .iter()
-                .filter(|found| match found.kind {
-                    capture::Kind::Touchpad => found.forward,
-                    _ => true,
+                .map(|device| {
+                    device
+                        .found
+                        .forward
+                        .then(|| device.found.device.grab())
+                        .transpose()
                 })
-                .map(|found| found.device.grab())
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|err| format!("cannot grab the input devices: {err}"))?;
-            Ok(Grabbed { _grabs: grabs })
+            for (device, grab) in devices.attached.iter_mut().zip(grabs) {
+                device.grab = grab;
+            }
+            devices.grabbed = true;
+            Ok(Grabbed { input: self })
         }
+    }
+
+    fn watch_devices(stopped: UnixStream, refresh: impl Fn()) -> io::Result<()> {
+        let stopped = Async::new(stopped)?;
+        // Subscribe before reconciling startup devices. Events queued during
+        // that scan are handled below, including permissions set by udev.
+        let monitor = Async::new(
+            udev::MonitorBuilder::new()?
+                .match_subsystem("input")?
+                .listen()?,
+        )?;
+        refresh();
+        async_io::block_on(async {
+            loop {
+                match select(
+                    std::pin::pin!(stopped.readable()),
+                    std::pin::pin!(monitor.readable()),
+                )
+                .await
+                {
+                    Either::Left((result, _)) => return result,
+                    Either::Right((result, _)) => result?,
+                }
+                // Drain the queue even after finding a matching event.
+                let mut changed = false;
+                for event in monitor.get_ref().iter() {
+                    changed |= event.sysname().as_encoded_bytes().starts_with(b"event");
+                }
+                if changed {
+                    refresh();
+                }
+            }
+        })
     }
 }
 
