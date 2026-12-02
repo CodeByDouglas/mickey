@@ -139,7 +139,7 @@ pub(super) fn join(
     }
     let known = peers
         .iter()
-        .position(|peer| peer.key == Some(member.key) || peer.address == member.address);
+        .position(|peer| peer.key == Some(member.key) || peer.address == Some(member.address));
     if let Some(index) = known {
         if let Some(position) = member.position
             && positions[index] != Some(position)
@@ -184,7 +184,7 @@ pub(super) fn add_peer(
         config::write(&path, &text)?;
         Ok(name)
     })?;
-    peers.push(Peer::new(name, address, None, Instant::now()));
+    peers.push(Peer::new(name, address.into(), None, Instant::now()));
     positions.push(position);
     Ok(peers.len() - 1)
 }

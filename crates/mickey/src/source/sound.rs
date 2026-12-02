@@ -54,7 +54,7 @@ pub(super) fn audio_target(
         return None;
     }
     let index = peers.iter().position(|peer| peer.key == Some(listener))?;
-    let address = peers[index].address;
+    let address = peers[index].address?;
     online[index].then(|| {
         (
             index,

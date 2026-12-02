@@ -10,6 +10,7 @@
 //! speed = 16
 //! ```
 
+mod address;
 pub mod audio;
 pub mod chord;
 mod edit;
@@ -19,6 +20,7 @@ mod interface;
 pub mod peers;
 pub mod version;
 
+pub use address::PeerAddress;
 pub use audio::{Audio, SoundMode, now_seconds};
 pub use edit::{add_peer, set_audio, set_hotkeys, set_key, set_position, toml_string};
 pub use hotkeys::{
@@ -226,7 +228,7 @@ pub enum Share {
 #[serde(deny_unknown_fields)]
 pub struct Peer {
     pub name: String,
-    pub address: SocketAddr,
+    pub address: PeerAddress,
     /// Goes straight to this peer, e.g. `"AltGr+RightShift+1"`.
     #[serde(default)]
     pub hotkey: Option<String>,
@@ -344,7 +346,7 @@ impl Config {
     pub fn peer_name(&self, ip: std::net::IpAddr) -> Option<&str> {
         self.peers
             .iter()
-            .find(|peer| peer.address.ip() == ip)
+            .find(|peer| peer.address.matches_ip(ip))
             .map(|peer| peer.name.as_str())
     }
 

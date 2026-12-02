@@ -14,7 +14,10 @@ only: no arrows or emoji, which Mickey's font may not have.
 - macOS on Apple Silicon is now supported: share keyboard, mouse,
   clipboard (keeping copies marked secret on the Mac), and shared sound
   (macOS 14.2 or newer), with a Menu Bar icon and LaunchAgent autostart.
-
+- Saved peer addresses can use a DNS hostname and port. Mickey resolves the
+  name again whenever it reconnects.
+- On x86_64 Linux, Nix users can run Mickey from its flake or install it
+  through Home Manager.
 - On Linux, reconnecting a mouse or keyboard while Mickey is running no
   longer requires restarting Mickey.
 

@@ -21,7 +21,9 @@ use std::time::Instant;
 /// One configured peer and its link, if it is connected.
 pub(super) struct Peer {
     pub(super) name: String,
-    pub(super) address: SocketAddr,
+    pub(super) endpoint: config::PeerAddress,
+    /// Most recent authenticated destination, or the configured literal IP.
+    pub(super) address: Option<SocketAddr>,
     pub(super) link: Option<Link>,
     /// When it last answered (a pong, its monitors…).
     pub(super) heard: Instant,
@@ -41,13 +43,14 @@ impl Peer {
     /// A peer not connected yet, last heard of at `heard`.
     pub(super) fn new(
         name: String,
-        address: SocketAddr,
+        endpoint: config::PeerAddress,
         key: Option<[u8; 32]>,
         heard: Instant,
     ) -> Peer {
         Peer {
             name,
-            address,
+            address: endpoint.numeric(),
+            endpoint,
             link: None,
             heard,
             key,
@@ -72,15 +75,15 @@ pub(super) struct Shared {
 }
 
 /// The addresses being paired with, shared with the threads doing it.
-pub(super) type Pairing = Arc<std::sync::Mutex<std::collections::HashSet<SocketAddr>>>;
+pub(super) type Pairing = Arc<std::sync::Mutex<std::collections::HashSet<config::PeerAddress>>>;
 
 /// Marks `address` as being paired with until dropped, whether the pairing
 /// worked or not.
-struct PairingWith(Pairing, SocketAddr);
+struct PairingWith(Pairing, config::PeerAddress);
 
 impl PairingWith {
-    fn start(pairing: &Pairing, address: SocketAddr) -> PairingWith {
-        pairing.lock_anyway().insert(address);
+    fn start(pairing: &Pairing, address: config::PeerAddress) -> PairingWith {
+        pairing.lock_anyway().insert(address.clone());
         PairingWith(Arc::clone(pairing), address)
     }
 }
@@ -95,38 +98,62 @@ impl Drop for PairingWith {
 /// hands the link to the main loop; if it fails, retries like any peer.
 pub(super) fn connect_first(
     index: usize,
-    name: String,
-    to: SocketAddr,
+    peer: &Peer,
     shared: &Arc<Shared>,
     back: &Sender<(usize, Link)>,
 ) {
     let (shared, back) = (Arc::clone(shared), back.clone());
+    let (name, endpoint, key) = (peer.name.clone(), peer.endpoint.clone(), peer.key);
     // Marked before the thread starts, so the main loop sees it at once.
-    let pairing = PairingWith::start(&shared.pairing, to);
+    let pairing = PairingWith::start(&shared.pairing, endpoint.clone());
     crate::threads::spawn("connect", move || {
-        let result = connect_and_pair(&shared.identity, &shared.trusted, &name, to);
+        // A changed key goes through pairing too, as a reinstalled PC
+        // should; the main loop then decides whether it may replace the
+        // pinned one (#184).
+        let result = dial(&endpoint, key, &shared.identity)
+            .and_then(|(to, link)| connect_and_pair(link, &shared.trusted, &name, to));
         drop(pairing);
         match result {
             Ok(link) => {
                 let _ = back.send((index, link));
             }
             Err(err) => {
-                println!("mickey: {name} ({to}) not connected: {err}");
-                reconnect(index, to, &shared, &back);
+                println!("mickey: {name} ({endpoint}) not connected: {err}");
+                reconnect(index, endpoint, key, &shared, &back);
             }
         }
     });
 }
 
+/// Resolve on the connection thread. A failed answer must not prevent
+/// trying other addresses, and a pinned key is checked before pairing.
+fn dial(
+    endpoint: &config::PeerAddress,
+    key: Option<[u8; 32]>,
+    identity: &Identity,
+) -> Result<(SocketAddr, Link), String> {
+    let mut error = "DNS returned no addresses".into();
+    let mut changed_identity = None;
+    for address in endpoint.resolve().map_err(|err| err.to_string())? {
+        match transport::connect(address, identity) {
+            Ok(link) if key.is_none_or(|key| key == *link.peer_key()) => {
+                return Ok((address, link));
+            }
+            Ok(link) => changed_identity = Some((address, link)),
+            Err(err) => error = err.to_string(),
+        }
+    }
+    changed_identity.ok_or(error)
+}
+
 /// Connects, asks to pair if the key is unknown, and waits for the peer to
 /// accept us.
-pub(super) fn connect_and_pair(
-    identity: &Identity,
+fn connect_and_pair(
+    mut link: Link,
     trusted: &trust::Shared,
     name: &str,
     to: SocketAddr,
 ) -> Result<Link, String> {
-    let mut link = transport::connect(to, identity).map_err(|err| err.to_string())?;
     let peer_key = *link.peer_key();
     if trusted.lock_anyway().is_trusted(&peer_key) {
         transport::hello(&mut link).map_err(|err| refusal(&err, false, name))?;
@@ -309,7 +336,8 @@ pub(super) fn open_data_link(
 /// trusted is left alone.
 pub(super) fn reconnect(
     index: usize,
-    to: SocketAddr,
+    endpoint: config::PeerAddress,
+    key: Option<[u8; 32]>,
     shared: &Arc<Shared>,
     back: &Sender<(usize, Link)>,
 ) {
@@ -317,7 +345,7 @@ pub(super) fn reconnect(
     crate::threads::spawn("reconnect", move || {
         loop {
             thread::sleep(RETRY_EVERY);
-            let Ok(mut link) = transport::connect(to, &shared.identity) else {
+            let Ok((to, mut link)) = dial(&endpoint, key, &shared.identity) else {
                 continue;
             };
             let trusted = shared.trusted.lock_anyway().is_trusted(link.peer_key());
@@ -402,6 +430,52 @@ mod tests {
     use super::*;
     use std::io::{Error, ErrorKind};
 
+    /// A PC that answers with another key than the pinned one, but a key
+    /// this PC trusts (it was paired again), still gets the Hello before
+    /// its link reaches the main loop: without it, the target never
+    /// starts serving that link.
+    #[test]
+    fn a_changed_but_trusted_key_still_says_hello() {
+        use std::net::TcpListener;
+        use std::time::Duration;
+        let target = Identity::generate().unwrap();
+        let scratch = crate::test_util::Scratch::new("changed-key-hello");
+        let trusted = trust::shared(&scratch.0).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        trusted
+            .lock_anyway()
+            .add(*target.public(), &addr.to_string())
+            .unwrap();
+        let served = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut link = transport::accept(stream, &target).unwrap();
+            link.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let first = link.recv();
+            if matches!(first, Ok(Message::Hello { .. })) {
+                transport::send_hello(&mut link).unwrap();
+            }
+            first.is_ok_and(|message| matches!(message, Message::Hello { .. }))
+        });
+        let shared = Arc::new(Shared {
+            identity: Identity::generate().unwrap(),
+            trusted,
+            pairing: Pairing::default(),
+        });
+        // Pinned to a key the target no longer has.
+        let peer = Peer::new(
+            "Desk".into(),
+            config::PeerAddress::Ip(addr),
+            Some([7; 32]),
+            Instant::now(),
+        );
+        let (back, links) = mpsc::channel();
+        connect_first(0, &peer, &shared, &back);
+        let (index, _link) = links.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(index, 0);
+        assert!(served.join().unwrap(), "the target never got a Hello");
+    }
+
     #[test]
     fn a_refused_pairing_says_what_to_do_on_the_other_pc() {
         let closed = refusal(&Error::from(ErrorKind::UnexpectedEof), true, "Desk");
@@ -419,8 +493,8 @@ mod tests {
     #[test]
     fn a_pairing_in_progress_is_marked_until_it_ends() {
         let pairing = Pairing::default();
-        let to: SocketAddr = "192.0.2.7:4242".parse().unwrap();
-        let marked = PairingWith::start(&pairing, to);
+        let to: config::PeerAddress = "192.0.2.7:4242".parse().unwrap();
+        let marked = PairingWith::start(&pairing, to.clone());
         assert!(
             pairing.lock_anyway().contains(&to),
             "a second Connect sees it"

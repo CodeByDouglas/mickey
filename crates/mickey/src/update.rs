@@ -218,7 +218,7 @@ pub fn apply(version: &str) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     if packaged() {
         return Err(
-            "this Mickey came from a .deb or .rpm: update it with your package manager (apt, dnf)"
+            "this Mickey came from a package (.deb, .rpm or Nix): update it with your package manager (apt, dnf, nix)"
                 .into(),
         );
     }
@@ -226,12 +226,19 @@ pub fn apply(version: &str) -> Result<(), String> {
     install(&path)
 }
 
-/// Linux: whether this Mickey was installed by a .deb or .rpm (under
-/// /usr, #176). Updating it from the tarball would put a second Mickey in
-/// ~/.local/bin, which the package manager knows nothing about.
+/// Linux: whether this Mickey was installed by a package manager: a .deb
+/// or .rpm (under /usr, #176) or Nix (under /nix/store). Updating it from
+/// the tarball would put a second Mickey in ~/.local/bin, which the package
+/// manager knows nothing about, and with Home Manager would overwrite the
+/// service file it manages.
 #[cfg(target_os = "linux")]
 fn packaged() -> bool {
-    std::env::current_exe().is_ok_and(|exe| exe.starts_with("/usr/"))
+    std::env::current_exe().is_ok_and(|exe| packaged_at(&exe))
+}
+
+#[cfg(target_os = "linux")]
+fn packaged_at(exe: &std::path::Path) -> bool {
+    exe.starts_with("/usr/") || exe.starts_with("/nix/store/")
 }
 
 /// Linux: unpacks the tarball and runs its `install.sh --update` (no sudo)
@@ -330,6 +337,19 @@ fn tag_name(json: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_package_managers_mickey_is_not_updated_from_the_tarball() {
+        use std::path::Path;
+        assert!(packaged_at(Path::new("/usr/bin/mickey")));
+        assert!(packaged_at(Path::new(
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-mickey-0.6.0/bin/mickey"
+        )));
+        assert!(!packaged_at(Path::new("/home/someone/.local/bin/mickey")));
+        // Only the store itself: a folder merely named like it is not Nix's.
+        assert!(!packaged_at(Path::new("/home/someone/nix/store/mickey")));
+    }
 
     use ed25519_dalek::{Signer, SigningKey};
 
